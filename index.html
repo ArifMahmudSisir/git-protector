@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Git Protector: block malware in git</title>
+<meta name="description" content="Free app for Windows, Linux and macOS that scans every git push, pull and clone, and removes malware from your GitHub repositories.">
+<link rel="icon" href="assets/icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top wrap">
+  <a class="brand" href="#top"><img src="assets/icon.png" alt="" width="32" height="32">Git Protector</a>
+  <nav aria-label="Main">
+    <a href="#download">Download</a>
+    <a href="#install">Install</a>
+    <a href="#use">How to use</a>
+    <a href="#creator">Creator</a>
+  </nav>
+</header>
+
+<main id="top">
+<section class="hero wrap">
+  <div>
+    <h1>Stop malware before git delivers it.</h1>
+    <p class="lead">Git Protector scans every push, pull and clone on your computer. If a commit carries malware, git refuses it and your files stay clean.</p>
+    <p class="actions">
+      <a class="button" id="main-download" href="#download">Download</a>
+      <a class="plain" href="#use">See how to use it</a>
+    </p>
+    <p class="small">Version <span data-version>1.2.0</span>. Needs git 2.28 or newer.</p>
+  </div>
+  <figure class="terminal">
+    <figcaption>What you see when a pull is blocked</figcaption>
+<pre tabindex="0"><b>$ git pull</b>
+
+git-protector: <em>INCOMING UPDATE BLOCKED.</em>
+The remote contains possible malware:
+  [CRITICAL] .vscode/tasks.json:14
+      VS Code task that runs by itself
+      when the folder is opened
+
+  Your local branches were NOT changed.</pre>
+  </figure>
+</section>
+
+<section class="band">
+  <div class="wrap">
+    <h2>What it does</h2>
+    <dl class="does">
+      <div><dt>Blocks infected commits</dt><dd>Checks push, fetch, pull and clone in every repository on your account.</dd></div>
+      <div><dt>Cleans GitHub</dt><dd>Scans all your GitHub repositories and removes the malware there. It never deletes a repository.</dd></div>
+      <div><dt>Scans projects and drives</dt><dd>Check a downloaded project before you open it, or scan the whole computer.</dd></div>
+      <div><dt>Runs in the tray</dt><dd>Starts when you log in, checks watched repositories and alerts you when it finds something.</dd></div>
+    </dl>
+    <figure class="shot"><img src="assets/app-github.png" width="1100" height="760" loading="lazy" alt="The GitHub tab listing four findings in a sample repository, with a Remove from GitHub button"><figcaption>The GitHub tab after scanning a sample repository.</figcaption></figure>
+  </div>
+</section>
+
+<section class="wrap" id="download">
+  <h2>Download</h2>
+  <ul class="files">
+    <li data-os="windows">
+      <h3>Windows</h3>
+      <p>Windows 10 and 11, 64-bit</p>
+      <a class="button" href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/GitProtector-Setup.exe" download>Download installer</a>
+      <p class="small"><span data-size="GitProtector-Setup.exe">24 MB</span></p>
+    </li>
+    <li data-os="linux">
+      <h3>Linux</h3>
+      <p>Ubuntu 20.04+, Debian 11+ and similar, 64-bit Intel/AMD</p>
+      <a class="button" href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/gitprotector_amd64.deb" download>Download .deb</a>
+      <p class="small"><span data-size="gitprotector_amd64.deb">45 MB</span></p>
+      <p>Other distributions: <a href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/GitProtector-linux-x86_64.tar.gz" download>download .tar.gz</a> <span class="small" data-size="GitProtector-linux-x86_64.tar.gz">53 MB</span></p>
+    </li>
+    <li data-os="mac">
+      <h3>macOS <span class="tag">Preview</span></h3>
+      <p>You build the app on your Mac with one command. It has not been tested on a Mac yet.</p>
+      <a class="button" href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/GitProtector-source.zip" download>Download source</a>
+      <p class="small"><span data-size="GitProtector-source.zip">146 KB</span></p>
+    </li>
+  </ul>
+  <p class="small">To check a download, compare it with <a href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>. Read the <a href="#signing">code signing policy</a>.</p>
+</section>
+
+<section class="wrap" id="install">
+  <h2>Install</h2>
+  <div class="tabs" hidden>
+    <button type="button" aria-controls="os-windows">Windows</button>
+    <button type="button" aria-controls="os-linux">Linux</button>
+    <button type="button" aria-controls="os-mac">macOS</button>
+  </div>
+  <div class="panel" id="os-windows">
+    <h3>Windows</h3>
+    <ol>
+      <li>Install <a href="https://git-scm.com/download/win">Git for Windows</a> if you don't have it.</li>
+      <li>Run <code>GitProtector-Setup.exe</code>. The installer isn't code-signed, so Windows may show a warning. Check the file against the SHA-256 list first, then choose <b>More info</b> and <b>Run anyway</b>.</li>
+      <li>Keep <b>Turn protection on now</b> and <b>Start when I log in</b> selected.</li>
+      <li>Look for the green shield in the system tray, next to the clock. If it's hidden, click the <b>^</b> arrow.</li>
+    </ol>
+  </div>
+  <div class="panel" id="os-linux">
+    <h3>Linux</h3>
+    <ol>
+      <li>Install the package:
+        <pre tabindex="0">sudo apt install ./gitprotector_amd64.deb</pre>
+        For the <code>.tar.gz</code>, run this instead:
+        <pre tabindex="0">tar -xzf GitProtector-linux-x86_64.tar.gz
+cd GitProtector &amp;&amp; ./install.sh</pre></li>
+      <li>Open <b>Git Protector</b> from the app menu and click <b>Turn protection on</b>.</li>
+      <li>From now on it starts when you log in, with an icon in the panel. GNOME shows the icon only with the AppIndicator extension. Without it, open the app from the menu.</li>
+    </ol>
+  </div>
+  <div class="panel" id="os-mac">
+    <h3>macOS</h3>
+    <ol>
+      <li>Install <a href="https://www.python.org/downloads/macos/">Python 3.10 or newer</a> from python.org, and git (<code>xcode-select --install</code>).</li>
+      <li>Unzip the source, open Terminal in that folder and run:
+        <pre tabindex="0">sh packaging/macos/build-mac.sh</pre></li>
+      <li>Open the <code>.dmg</code> file in the <code>dist</code> folder and drag <b>GitProtector</b> to Applications.</li>
+      <li>Open it and click <b>Turn protection on</b>. The shield appears in the menu bar, and the app starts when you log in.</li>
+    </ol>
+  </div>
+</section>
+
+<section class="wrap" id="use">
+  <h2>How to use it</h2>
+  <figure class="shot"><img src="assets/app-protection.png" width="1100" height="760" loading="lazy" alt="The Protection tab showing the green Protected label and the settings"><figcaption>The Protection tab.</figcaption></figure>
+  <div class="tasks">
+    <article><h3>Turn protection on</h3><p>On <b>Protection</b>, click <b>Turn protection on</b>. The label turns green. Use git as usual; every push, pull and clone is now scanned.</p></article>
+    <article><h3>Watch your repositories</h3><p>On <b>Repositories</b>, click <b>Find repositories in folder</b> and choose your projects folder. You get an alert if someone pushes malware to one of them.</p></article>
+    <article><h3>Check a project before opening it</h3><p>On <b>Scan folder</b>, choose the folder and click <b>Scan</b>. <b>Clean automatically</b> removes the malware and keeps the project working.</p></article>
+    <article><h3>Scan the whole computer</h3><p>On <b>Full scan</b>, click <b>Scan this computer</b>. It checks your drives, git repositories, VS Code settings and startup programs.</p></article>
+    <article><h3>Clean GitHub</h3><p>On <b>GitHub</b>, connect, click <b>Scan all repositories</b>, review the results, then click <b>Remove from GitHub</b>. Removing malware from old commits rewrites history, so tell your team first.</p></article>
+    <article><h3>Undo a clean-up</h3><p>Files you clean or quarantine on your computer can be put back from <b>Quarantine</b>. Files you delete permanently can't.</p></article>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap split">
+    <div>
+      <h2>In the tray, from startup</h2>
+      <p>Closing the window doesn't stop Git Protector. It keeps running in the Windows system tray, the Mac menu bar or the Linux panel.</p>
+      <p>To stop it starting by itself, untick <b>Start when the computer turns on</b> in the tray menu or on the Protection tab.</p>
+    </div>
+    <dl class="traykey">
+      <div><dt><img src="assets/icon.png" alt="" width="36" height="36"> Green shield</dt><dd>Protection is on.</dd></div>
+      <div><dt><img src="assets/icon-off.png" alt="" width="36" height="36"> Grey shield, red dot</dt><dd>Protection is off. Open the app and turn it on.</dd></div>
+      <div><dt>Tray menu</dt><dd>Open the app, check repositories now, choose whether it starts at login, or quit.</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="wrap" id="limits">
+  <h2>Good to know</h2>
+  <details><summary>Is it an antivirus?</summary><p>No. It checks git traffic and files for the kinds of malware spread through repositories. Keep your antivirus on. New malware can be missed, and safe code is sometimes flagged.</p></details>
+  <details><summary>Can it stop someone pushing with my stolen GitHub login?</summary><p>Not from their computer. It stops those commits reaching yours. Turn on two-factor login and block force-pushes on GitHub to stop the push itself.</p></details>
+  <details><summary>Does it send my code anywhere?</summary><p>No. Scanning happens on your computer. The app contacts GitHub only when you use the GitHub tab, and your git servers when it checks watched repositories.</p></details>
+  <details><summary>A safe push was blocked. What now?</summary><p>Check the file named in the message. If you're sure it's safe, set <code>GITPROTECTOR_ALLOW=1</code> for that one push.</p></details>
+  <details><summary>How do I uninstall it?</summary><p>Click <b>Turn protection off</b> first. On Windows, use Settings, Apps. On Debian or Ubuntu, run <code>sudo apt remove gitprotector</code>. On a Mac, untick start at login, quit, and delete the app.</p></details>
+</section>
+
+<section class="wrap" id="signing">
+  <h2>Code signing policy</h2>
+  <p>Windows releases are not signed yet. We are preparing an application to SignPath Foundation. Once it is accepted: free code signing provided by <a href="https://about.signpath.io">SignPath.io</a>, certificate by <a href="https://signpath.org">SignPath Foundation</a>.</p>
+  <p>Author, reviewer and approver: <a href="https://github.com/ArifMahmudSisir">Arif Mahmud Sisir</a>. Every release is built from the public source code and approved by hand.</p>
+  <h3>Privacy</h3>
+  <p>Git Protector has no telemetry and sends nothing to its author. It connects to the git servers of repositories you choose to watch, and to GitHub when you use the GitHub tab.</p>
+</section>
+</main>
+
+<footer id="creator">
+  <div class="wrap split">
+    <div>
+      <h2>Created by Arif Mahmud Sisir</h2>
+      <p>Arif designed and built Git Protector to keep malware out of the code developers share.</p>
+      <p><a href="https://github.com/ArifMahmudSisir">github.com/ArifMahmudSisir</a> · <a href="https://github.com/ArifMahmudSisir/git-protector">Source code</a></p>
+    </div>
+    <p class="small">Git Protector <span data-version>1.2.0</span><br>© 2026 Arif Mahmud Sisir. Open source, MIT license.</p>
+  </div>
+</footer>
+<script src="script.js"></script>
+</body>
+</html>
