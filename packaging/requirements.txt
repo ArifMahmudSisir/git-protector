@@ -1,0 +1,4 @@
+# Needed for the tray icon and for building the app. The scanner itself uses only the standard library.
+pystray==0.19.5
+pillow==13.0.0
+pyinstaller==6.22.3

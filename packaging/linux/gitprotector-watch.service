@@ -1,0 +1,12 @@
+# Optional, for machines without a desktop: keep watching repos in the background.
+#   cp gitprotector-watch.service ~/.config/systemd/user/
+#   systemctl --user enable --now gitprotector-watch
+[Unit]
+Description=Git Protector remote watcher
+
+[Service]
+ExecStart=%h/.local/bin/gitprotector watch
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

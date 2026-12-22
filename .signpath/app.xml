@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "app": our two programs. Libraries by other projects are left as they are. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file-set product-name="Git Protector" product-version="${version}">
+      <include path="GitProtector.exe" />
+      <include path="scanner/gitprotector-cli.exe" />
+      <for-each>
+        <authenticode-sign description="Git Protector" />
+      </for-each>
+    </pe-file-set>
+  </zip-file>
+</artifact-configuration>
