@@ -61,6 +61,8 @@ dd { margin: .2rem 0 0; color: var(--soft); }
 .tabs:not([hidden]) { display: flex; gap: .25rem; border-bottom: 1px solid var(--line); margin-bottom: 1.5rem; }
 .tabs button { font: inherit; font-weight: 600; color: var(--soft); background: none; border: 0; border-bottom: 3px solid transparent; padding: .7rem 1rem; cursor: pointer; }
 .tabs button[aria-pressed="true"] { color: var(--ink); border-color: var(--green); }
+.news { padding-left: 1.4rem; margin: 0; max-width: 70ch; }
+.news li { margin-bottom: .5rem; }
 .panel ol { padding-left: 1.4rem; margin: 0; max-width: 70ch; }
 .panel li { margin-bottom: 1rem; }
 .panel pre { background: var(--term); color: var(--term-ink); padding: .8rem 1rem; border-radius: 6px; overflow-x: auto; margin: .6rem 0; }

@@ -28,7 +28,7 @@
       <a class="button" id="main-download" href="#download">Download</a>
       <a class="plain" href="#use">See how to use it</a>
     </p>
-    <p class="small">Version <span data-version>1.4.0</span>. Needs git 2.28 or newer.</p>
+    <p class="small">Version <span data-version>1.4.3</span>. Needs git 2.28 or newer.</p>
   </div>
   <figure class="terminal">
     <figcaption>What you see when a pull is blocked</figcaption>
@@ -77,10 +77,21 @@ The remote contains possible malware:
       <h3>macOS <span class="tag">Preview</span></h3>
       <p>You build the app on your Mac with one command. It has not been tested on a Mac yet.</p>
       <a class="button" href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/GitProtector-source.zip" download>Download source</a>
-      <p class="small"><span data-size="GitProtector-source.zip">167 KB</span></p>
+      <p class="small"><span data-size="GitProtector-source.zip">181 KB</span></p>
     </li>
   </ul>
   <p class="small">To check a download, compare it with <a href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>. Read the <a href="#signing">code signing policy</a>.</p>
+</section>
+
+<section class="wrap" id="new">
+  <h2>New in version 1.4.3</h2>
+  <ul class="news">
+    <li>Closes several ways malware could get past the scan. Update if you have an older version.</li>
+    <li>If a push, pull or clone can't be checked, it is now stopped instead of let through.</li>
+    <li>Quarantine, delete and the GitHub clean-up remove an infected <code>.vscode</code> folder completely.</li>
+    <li>GitHub scans try again when a download is interrupted.</li>
+    <li>Confirmation windows fit on the screen, however many files you select.</li>
+  </ul>
 </section>
 
 <section class="wrap" id="install">
@@ -129,7 +140,7 @@ cd GitProtector &amp;&amp; ./install.sh</pre></li>
   <div class="tasks">
     <article><h3>Turn protection on</h3><p>On <b>Protection</b>, click <b>Turn protection on</b>. The label turns green. Use git as usual; every push, pull and clone is now scanned.</p></article>
     <article><h3>Watch your repositories</h3><p>On <b>Repositories</b>, click <b>Find repositories in folder</b> and choose your projects folder. You get an alert if someone pushes malware to one of them.</p></article>
-    <article><h3>Check a project before opening it</h3><p>On <b>Scan folder</b>, choose the folder and click <b>Scan</b>. <b>Clean automatically</b> removes the malware and keeps the project working.</p></article>
+    <article><h3>Check a project before opening it</h3><p>On <b>Scan folder</b>, choose the folder and click <b>Scan</b>. <b>Clean automatically</b> removes the malware and keeps the project working. <b>Quarantine</b> and <b>Delete permanently</b> remove an infected <code>.vscode</code> folder completely, including your own settings in it.</p></article>
     <article><h3>Scan the whole computer</h3><p>On <b>Full scan</b>, click <b>Scan this computer</b>. It checks every folder on your drives, VS Code settings and startup programs. The first scan of a full drive can take a while.</p></article>
     <article><h3>Clean GitHub</h3><p>On <b>GitHub</b>, connect, click <b>Scan all repositories</b>, review the results, then click <b>Remove from GitHub</b>. Removing malware from old commits rewrites history, so tell your team first.</p></article>
     <article><h3>Undo a clean-up</h3><p>Files you clean or quarantine on your computer can be put back from <b>Quarantine</b>. Files you delete permanently can't.</p></article>
@@ -157,6 +168,8 @@ cd GitProtector &amp;&amp; ./install.sh</pre></li>
   <details><summary>Can it stop someone pushing with my stolen GitHub login?</summary><p>Not from their computer. It stops those commits reaching yours. Turn on two-factor login and block force-pushes on GitHub to stop the push itself.</p></details>
   <details><summary>Does it send my code anywhere?</summary><p>No. Scanning happens on your computer. The app contacts GitHub only when you use the GitHub tab, and your git servers when it checks watched repositories.</p></details>
   <details><summary>A safe push was blocked. What now?</summary><p>Check the file named in the message. If you're sure it's safe, set <code>GITPROTECTOR_ALLOW=1</code> for that one push.</p></details>
+  <details><summary>Git says something could not be checked. What now?</summary><p>Git Protector stops what it can't check. Try again first. If you trust the repository, set <code>GITPROTECTOR_ALLOW=1</code> for that one command.</p></details>
+  <details><summary>Does it slow git down?</summary><p>Everyday pushes and pulls scan only what is new. The first clone of a large repository takes longer, because all of it is checked.</p></details>
   <details><summary>How do I uninstall it?</summary><p>Click <b>Turn protection off</b> first. On Windows, use Settings, Apps. On Debian or Ubuntu, run <code>sudo apt remove gitprotector</code>. On a Mac, untick start at login, quit, and delete the app.</p></details>
 </section>
 
@@ -176,7 +189,7 @@ cd GitProtector &amp;&amp; ./install.sh</pre></li>
       <p>Arif designed and built Git Protector to keep malware out of the code developers share.</p>
       <p><a href="https://github.com/ArifMahmudSisir">github.com/ArifMahmudSisir</a> · <a href="https://github.com/ArifMahmudSisir/git-protector">Source code</a></p>
     </div>
-    <p class="small">Git Protector <span data-version>1.4.0</span><br>© 2026 Arif Mahmud Sisir. Open source, MIT license.</p>
+    <p class="small">Git Protector <span data-version>1.4.3</span><br>© 2026 Arif Mahmud Sisir. Open source, MIT license.</p>
   </div>
 </footer>
 <script src="script.js"></script>
