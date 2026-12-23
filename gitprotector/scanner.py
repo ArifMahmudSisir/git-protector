@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import gitutil
+from .progress import QUIET
 from .rules import RANK, Finding, content_rules, git_path_rules, norm_path, path_rules
 
 MAX_BLOB = 2 * 1024 * 1024
@@ -49,13 +50,15 @@ class ScanReport:
         return self.findings[0].severity if self.findings else ""
 
 
-def scan_content(path: str, data, extra_iocs=(), in_git=False) -> list:
+def scan_content(path: str, data, extra_iocs=(), in_git=False, known_only=False) -> list:
     path = norm_path(path)
     found = path_rules(path) + (git_path_rules(path) if in_git else [])
     if data is None or b"\0" in data[:8000]:
         return found
     text = data.decode("utf-8", "replace")
-    found += content_rules(path, text, extra_iocs)
+    found += content_rules(path, text, extra_iocs, known_only)
+    if not any(f.rule in COMMENT_SAFE_RULES for f in found):
+        return found
     # A command written in a comment (install instructions) cannot run.
     lines = text.splitlines()
     return [f for f in found if not (f.rule in COMMENT_SAFE_RULES and f.line and 0 < f.line <= len(lines)
@@ -64,14 +67,15 @@ def scan_content(path: str, data, extra_iocs=(), in_git=False) -> list:
 
 # ---------------------------------------------------------------- folders on disk
 
-def scan_worktree(root, include_node_modules=False, max_files=60000, progress=None, extra_iocs=()) -> ScanReport:
-    report = ScanReport()
-    skip = set(SKIP_DIRS) | (set() if include_node_modules else {"node_modules"})
+FOLDER_STEPS = [("find", "Find files", 1), ("files", "Check files", 9)]
+
+
+def _files(root, skip):
+    """Every file below ``root``."""
     stack = [str(root)]
     while stack:
-        current = stack.pop()
         try:
-            entries = list(os.scandir(current))
+            entries = list(os.scandir(stack.pop()))
         except OSError:
             continue
         for entry in entries:
@@ -79,26 +83,43 @@ def scan_worktree(root, include_node_modules=False, max_files=60000, progress=No
                 if entry.is_dir(follow_symlinks=False):
                     if entry.name not in skip:
                         stack.append(entry.path)
-                    continue
-                if not entry.is_file(follow_symlinks=False):
-                    continue
-                if report.scanned >= max_files:
-                    report.truncated = True
-                    return report
-                rel = os.path.relpath(entry.path, root)
-                size = entry.stat().st_size
-                data = None
-                if size <= MAX_BLOB:
-                    with open(entry.path, "rb") as fh:
-                        data = fh.read()
-                report.scanned += 1
-                found = scan_content(rel, data, extra_iocs)
-                if found:
-                    report.add(found)
-                if progress and report.scanned % 500 == 0:
-                    progress(report.scanned)
+                elif entry.is_file(follow_symlinks=False):
+                    yield entry
             except OSError:
                 continue
+
+
+def scan_worktree(root, include_node_modules=False, max_files=60000, progress=QUIET, extra_iocs=()) -> ScanReport:
+    report = ScanReport()
+    skip = set(SKIP_DIRS) | (set() if include_node_modules else {"node_modules"})
+    total = 0
+    if progress is not QUIET:  # count first, so the bar shows a real share of the work
+        progress.step("find")
+        for entry in _files(root, skip):
+            if total >= max_files:
+                break
+            total += 1
+            progress.step("find", total, detail=entry.path)
+        progress.step("files", 0, total)
+    for entry in _files(root, skip):
+        if report.scanned >= max_files:
+            report.truncated = True
+            break
+        try:
+            rel = os.path.relpath(entry.path, root)
+            size = entry.stat().st_size
+            data = None
+            if size <= MAX_BLOB:
+                with open(entry.path, "rb") as fh:
+                    data = fh.read()
+            report.scanned += 1
+            found = scan_content(rel, data, extra_iocs)
+            if found:
+                report.add(found)
+                progress.found(len(report.findings))
+            progress.step("files", report.scanned, total, rel)
+        except OSError:
+            continue
     return report
 
 
@@ -177,13 +198,17 @@ def scan_commits(repo, include, exclude, extra_iocs=(), max_commits=MAX_COMMITS)
     return report
 
 
-def scan_repo(repo, extra_iocs=()) -> ScanReport:
+REPO_STEPS = [*FOLDER_STEPS, ("commit", "Last commit", 3), ("remote", "Remote branches", 4)]
+
+
+def scan_repo(repo, extra_iocs=(), progress=QUIET) -> ScanReport:
     """Full check of a local repository: its checked-out commit and every remote-tracking tip."""
     report = ScanReport()
     head = gitutil.run(["rev-parse", "--verify", "-q", "HEAD"], cwd=repo, check=False).stdout.strip()
     # "Your files" = what is on disk right now (so deleting or cleaning a file shows up at once).
-    disk = scan_worktree(repo, extra_iocs=extra_iocs)
+    disk = scan_worktree(repo, extra_iocs=extra_iocs, progress=progress)
     report.merge(disk)
+    progress.step("commit")
     if head:
         # Things still in the last commit but no longer on disk: deleted/cleaned, not committed yet.
         on_disk = {(f.rule, f.path) for f in disk.findings}
@@ -200,7 +225,10 @@ def scan_repo(repo, extra_iocs=()) -> ScanReport:
         name = name[len("refs/remotes/"):]
         if name and not name.endswith("/HEAD"):
             tips.setdefault(sha, name)
-    for tip, name in tips.items():
+    progress.found(len(report.findings))
+    progress.step("remote", 0, len(tips))
+    for i, (tip, name) in enumerate(tips.items()):
+        progress.step("remote", i, len(tips), name)
         if tip == head or (head and gitutil.is_ancestor(tip, head, cwd=repo)):
             continue  # nothing there that is not already in the checked-out commit
         remote = ScanReport()
@@ -210,6 +238,8 @@ def scan_repo(repo, extra_iocs=()) -> ScanReport:
         for f in remote.findings:
             f.location = f"remote:{name}"
         report.merge(remote)
+        progress.found(len(report.findings))
+    progress.step("remote", len(tips), len(tips))
     return report
 
 

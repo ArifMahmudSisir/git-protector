@@ -8,12 +8,16 @@ A desktop app for Windows, Linux and macOS (preview), by Arif Mahmud Sisir, that
 - **Watches your repositories**: fetches them on a schedule, so a malicious force-push made
   with a stolen GitHub login is caught and reported even if you never pull.
 - **Scans folders** (for example a downloaded project) before you open them.
-- **Scans the whole computer** (Full scan tab): every fixed drive, every git repository found and
-  its remote branches, VS Code / Cursor user settings, and programs that start automatically
-  (Windows Run keys, Startup folder, scheduled tasks; Linux autostart, crontab, systemd user units,
-  shell profiles). Quick mode skips `node_modules` and virtualenvs; Deep mode reads everything.
+- **Scans the whole computer** (Full scan tab): every folder on every fixed drive, including Windows, installed
+  programs and AppData, plus VS Code / Cursor user settings,
+  and programs that start automatically (Windows Run keys, Startup folder, scheduled tasks; Linux autostart,
+  crontab, systemd user units, shell profiles). It uses all processor cores but one. Inside installed programs
+  and packages only known malware is reported, and files there are never changed. Notes and logs (`.txt`, `.md`,
+  `.log`, ...) and online-only cloud files are not read. Quick mode reads projects and code only.
+- **Shows every step** of a scan or clean-up: a progress bar, the steps with their counts, the file or
+  repository of this moment, findings so far and the time taken.
 - **Cleans GitHub** (GitHub tab): scans every branch of every repository your account can reach, and
-  removes the malware there.
+  removes the malware there. Eight repositories are scanned at the same time.
 - **Checks itself**: alerts you if something changes its git hooks, its program files or git's hooks setting.
 - **Runs in the background.** Closing the window keeps it running: watched repositories are still
   checked and any detection pops up an alert. It starts at login with no window. Opening it again
@@ -31,8 +35,8 @@ every high and critical one) and choose:
 | Action | What happens |
 |---|---|
 | **Clean automatically** (recommended) | `.vscode/tasks.json`, `.vscode/settings.json`, `package.json` and devcontainer files keep their safe parts; only the auto-run task, the auto-tasks setting or the risky install script is removed. Other flagged files go to quarantine. |
-| **Quarantine** | Whole files move to the quarantine vault, renamed `*.quarantined` and read-only, so they cannot run or be imported. They can be restored. |
-| **Delete permanently** | Files are deleted, with no copy kept. |
+| **Quarantine** | Whole files move to the quarantine vault, renamed `*.quarantined` and read-only, so they cannot run or be imported. An infected `.vscode` folder moves completely, with your own settings in it. They can be restored. |
+| **Delete permanently** | Files are deleted, with no copy kept. An infected `.vscode` folder is deleted completely. |
 
 **Keeping the project working:** in the incident, `manage.py` imported the malicious
 `utils/session.py`, so deleting that file alone would stop the server starting with an
@@ -41,6 +45,11 @@ every high and critical one) and choose:
 compiled. If it would no longer compile, the edit is undone and you're told which file to fix. If a
 file was already broken by the malware, you're told how to restore it from git. Every edited file is
 backed up in the quarantine entry, so **Restore** puts back exactly what was there.
+
+**Leftover folders:** a folder such as `.vscode` or `utils` is removed too if the cleanup leaves it
+empty. A folder that still holds any other file is kept, because those files may be yours. The exception is a
+project's infected `.vscode` folder: **Quarantine**, **Delete permanently** and the GitHub clean-up remove
+all of it. The `.vscode` in your home folder (VS Code's own extensions) is never removed as a whole.
 
 **Every action checks the file again first.** A file that is clean on disk now (for example, when the
 finding came from GitHub's branch) is never touched.

@@ -10,19 +10,13 @@ import sys
 import threading
 import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from tkinter import filedialog, messagebox, ttk
 
-from . import APP_NAME, AUTHOR, __version__, autostart, config, fullscan, github, hooks, remediate, scanner, selfcheck, tray, watcher
-from .rules import Finding
-
-BG = "#f6f7f9"
-CARD = "#ffffff"
-TEXT = "#1d2433"
-MUTED = "#667085"
-GREEN = "#12805c"
-RED = "#c2312c"
-AMBER = "#b25e09"
-SEV_COLORS = {"critical": RED, "high": "#d4561c", "medium": AMBER}
+from . import (APP_NAME, AUTHOR, __version__, autostart, config, fullscan, github, hooks, progress, remediate, scanner,
+               selfcheck, tray, ui, watcher)
+from .rules import HIGH_CONFIDENCE_RULES, Finding
+from .ui import AMBER, BG, GREEN, MUTED, RED, SEV_COLORS, TEXT
 
 ALERT_TYPES = {"push_blocked", "fetch_blocked", "forced_update", "local_malware", "remote_malware", "self_tampered"}
 EVENT_LABELS = {
@@ -37,11 +31,12 @@ SEVERITY_CHOICES = [("critical", "Critical only"), ("high", "High and critical (
                     ("medium", "Medium and above (strict)")]
 
 
-def _find_repos(root: str, max_depth=5) -> list[str]:
+def _find_repos(root: str, job=progress.QUIET, max_depth=5) -> list[str]:
     found = []
     skip = {"node_modules", ".venv", "venv", "__pycache__", "AppData", "$RECYCLE.BIN"}
 
     def walk(path, depth):
+        job.step("find", len(found), detail=path)
         if os.path.exists(os.path.join(path, ".git")):
             found.append(os.path.abspath(path))
             return
@@ -66,14 +61,14 @@ class App:
         self.repo_state: dict[str, dict] = {}
         self.wake = threading.Event()
         self.last_watch = "never"
+        self.last_result = ("", MUTED)
         self.alerted: set = set()
 
         root.title(f"{APP_NAME}")
-        h = min(760, root.winfo_screenheight() - 80)
-        root.geometry(f"1100x{h}")
-        root.minsize(860, 540)
-        root.configure(bg=BG)
-        self._style()
+        self.font = ui.setup(root)
+        w, h = min(ui.px(1180), root.winfo_screenwidth() - 40), min(ui.px(780), root.winfo_screenheight() - 80)
+        root.geometry(f"{w}x{h}")
+        root.minsize(min(ui.px(1060), w), min(ui.px(620), h))
         self._build()
 
         events, self.offset = config.read_events(0)
@@ -90,56 +85,50 @@ class App:
         self.refresh_repos()
 
         threading.Thread(target=self._watch_loop, daemon=True).start()
-        root.after(300, self._pump)
+        root.after(100, self._pump)
         root.after(2000, self._poll_events)
         # Closing the window keeps protection running in the background (watcher + alerts).
         root.protocol("WM_DELETE_WINDOW", self.hide_to_background)
         if minimized:
             root.withdraw()
 
-    # ------------------------------------------------------------ look
+    def _icon(self, size):
+        """The shield at about ``size`` pixels; None if the picture is missing."""
+        try:
+            big = tk.PhotoImage(file=os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon-256.png"))
+            return big.subsample(max(1, round(256 / ui.px(size))))
+        except tk.TclError:
+            return None
 
-    def _style(self):
-        s = ttk.Style(self.root)
-        s.theme_use("clam")
-        base = (("Segoe UI", 10) if os.name == "nt" else ("Helvetica Neue", 13) if sys.platform == "darwin"
-                else ("DejaVu Sans", 10))
-        self.font = base
-        s.configure(".", background=BG, foreground=TEXT, font=base)
-        s.configure("TFrame", background=BG)
-        s.configure("Card.TFrame", background=CARD, relief="solid", borderwidth=1)
-        s.configure("Card.TLabel", background=CARD)
-        s.configure("Muted.TLabel", foreground=MUTED, background=CARD)
-        s.configure("Title.TLabel", font=(base[0], 18, "bold"), background=BG)
-        s.configure("H.TLabel", font=(base[0], 12, "bold"), background=CARD)
-        s.configure("TNotebook", background=BG, borderwidth=0)
-        s.configure("TNotebook.Tab", padding=(16, 8), font=(base[0], 10, "bold"))
-        s.configure("Treeview", rowheight=26, fieldbackground=CARD, background=CARD)
-        s.configure("Treeview.Heading", font=(base[0], 10, "bold"))
-        s.configure("Accent.TButton", font=(base[0], 10, "bold"), padding=(14, 6))
-        s.configure("TButton", padding=(10, 5))
-        s.configure("TCheckbutton", background=CARD)
-        s.configure("TRadiobutton", background=CARD)
+    def _panel(self, page, badge=True):
+        panel = ui.StepPanel(page, (lambda text: self.nb.badge(page, text)) if badge else lambda text: None)
+        panel.pack(fill="x", pady=(0, ui.px(12)))
+        return panel
 
-    def _card(self, parent, **pack):
-        f = ttk.Frame(parent, style="Card.TFrame", padding=16)
-        f.pack(fill="x", pady=(0, 12), **pack)
-        return f
+    def _run(self, panel, title, steps, work, unit="", always=lambda: None):
+        """Run ``work(job)`` in a thread while ``panel`` shows its steps. It returns a function that is called on
+        the UI thread when done, and must call panel.finish. ``always`` runs before it, also after an error."""
+        job = progress.Tracker(title, steps, unit)
+        panel.start(job)
+
+        def run():
+            try:
+                done = work(job)
+            except Exception as exc:  # never take the app down
+                error = str(exc)
+
+                def done():
+                    panel.finish(job, f"Could not finish: {error}", RED, "error")
+            self.q.put(("call", lambda: (always(), done())))
+        threading.Thread(target=run, daemon=True).start()
+        return job
 
     # ------------------------------------------------------------ layout
 
     def _build(self):
-        top = ttk.Frame(self.root, padding=(20, 16, 20, 8))
-        top.pack(fill="x")
-        ttk.Label(top, text=APP_NAME, style="Title.TLabel").pack(side="left")
-        self.pill = tk.Label(top, text="", font=(self.font[0], 11, "bold"), fg="white", padx=14, pady=4)
-        self.pill.pack(side="left", padx=14)
-        ttk.Label(top, text=f"v{__version__} by {AUTHOR}", foreground=MUTED).pack(side="right")
-        ttk.Button(top, text="Quit Git Protector", command=self.quit_app).pack(side="right", padx=12)
-
-        nb = ttk.Notebook(self.root)
-        nb.pack(fill="both", expand=True, padx=20, pady=(4, 16))
-        self.nb = nb
+        self.side_icon, self.hero_icon = self._icon(32), self._icon(64)
+        self.warn_icon = ui.warning_picture(ui.px(60))
+        nb = self.nb = ui.Pages(self.root, APP_NAME, self.side_icon)
         self._tab_overview(nb)
         self._tab_repos(nb)
         self._tab_scan(nb)
@@ -147,172 +136,201 @@ class App:
         self._tab_github(nb)
         self._tab_quarantine(nb)
         self._tab_activity(nb)
+        self.pill = tk.Label(nb.foot, font=(self.font[0], self.font[1], "bold"), fg="white", pady=ui.px(6))
+        self.pill.pack(fill="x", pady=(0, ui.px(8)))
+        ttk.Button(nb.foot, text="Quit Git Protector", style="Nav.TButton", command=self.quit_app).pack(fill="x")
+        tk.Label(nb.foot, text=f"Version {__version__}\nby {AUTHOR}", bg=ui.SIDE, fg="#8fa99b", justify="left",
+                 font=(self.font[0], self.font[1] - 1)).pack(anchor="w", padx=ui.px(14), pady=(ui.px(8), 0))
 
     def _tab_overview(self, nb):
-        tab = ttk.Frame(nb, padding=(0, 14, 0, 0))
-        nb.add(tab, text="Protection")
+        tab = nb.add("Protection", "Is this computer protected, and how strict should it be?")
+        px = ui.px
 
-        card = self._card(tab)
-        row = ttk.Frame(card, style="Card.TFrame", borderwidth=0)
-        row.pack(fill="x")
-        left = ttk.Frame(row, style="Card.TFrame", borderwidth=0)
+        hero = ui.card(tab, 18)
+        hero.pack(fill="x", pady=(0, px(12)))
+        self.status_icon = ttk.Label(hero, style="Card.TLabel")
+        self.status_icon.pack(side="left", padx=(0, px(16)))
+        self.toggle_btn = ttk.Button(hero, text="", style="Card.TButton", command=self.toggle_protection)
+        self.toggle_btn.pack(side="right", padx=(px(12), 0))
+        left = ttk.Frame(hero, style="Inner.TFrame")
         left.pack(side="left", fill="x", expand=True)
-        self.status_title = ttk.Label(left, text="", style="H.TLabel")
+        self.status_title = ttk.Label(left, text="", style="Big.TLabel")
         self.status_title.pack(anchor="w")
-        self.status_lines = ttk.Label(left, text="", style="Muted.TLabel", justify="left", wraplength=760)
-        self.status_lines.pack(anchor="w", pady=(6, 0))
-        self.toggle_btn = ttk.Button(row, text="", style="Accent.TButton", command=self.toggle_protection)
-        self.toggle_btn.pack(side="right", padx=(12, 0))
+        self.status_lines = ui.wrap(ttk.Label(left, text="", style="Muted.TLabel", justify="left"))
+        self.status_lines.pack(fill="x", pady=(px(4), 0))
 
-        st = self._card(tab)
-        ttk.Label(st, text="Settings", style="H.TLabel").grid(row=0, column=0, sticky="w", columnspan=3)
-        ttk.Label(st, text="Block when a finding is:", style="Card.TLabel").grid(row=1, column=0, sticky="nw", pady=(10, 0))
+        tiles = ttk.Frame(tab)
+        tiles.pack(fill="x", pady=(0, px(12)))
+        self.tiles = {}
+        for i, (key, label) in enumerate((("watched", "Repositories watched"), ("last", "Last check"),
+                                          ("blocked", "Times blocked (activity log)"), ("vault", "Items in quarantine"))):
+            tiles.columnconfigure(i, weight=1, uniform="tiles")
+            c = ui.card(tiles, 14)
+            c.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else px(6), 0 if i == 3 else px(6)))
+            self.tiles[key] = ttk.Label(c, text="0", style="Big.TLabel")
+            self.tiles[key].pack(anchor="w")
+            ttk.Label(c, text=label, style="Small.TLabel").pack(anchor="w")
+
+        low = ttk.Frame(tab)
+        low.pack(fill="both", expand=True)
+        low.columnconfigure(0, weight=5, uniform="low")
+        low.columnconfigure(1, weight=4, uniform="low")
+        st = ui.card(low, 18)
+        st.grid(row=0, column=0, sticky="new", padx=(0, px(6)))
+        ttk.Label(st, text="Settings", style="H.TLabel").pack(anchor="w")
+        ttk.Label(st, text="Block when a finding is", style="Muted.TLabel").pack(anchor="w", pady=(px(8), px(2)))
         self.sev_var = tk.StringVar(value=self.cfg["block_severity"])
-        for i, (val, label) in enumerate(SEVERITY_CHOICES):
-            ttk.Radiobutton(st, text=label, value=val, variable=self.sev_var, command=self.save_settings).grid(
-                row=1 + i, column=1, sticky="w", pady=(10 if i == 0 else 0, 0))
+        for val, label in SEVERITY_CHOICES:
+            ttk.Radiobutton(st, text=label, value=val, variable=self.sev_var, command=self.save_settings).pack(anchor="w")
+        ttk.Label(st, text="Also", style="Muted.TLabel").pack(anchor="w", pady=(px(8), px(2)))
         self.forced_var = tk.BooleanVar(value=self.cfg["block_forced_updates"])
-        ttk.Checkbutton(st, text="Also refuse remote force-pushes that contain no detected malware",
-                        variable=self.forced_var, command=self.save_settings).grid(row=4, column=1, sticky="w", pady=(8, 0))
-        ttk.Label(st, text="Check watched repos every:", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=(10, 0))
-        iv = ttk.Frame(st, style="Card.TFrame", borderwidth=0)
-        iv.grid(row=5, column=1, sticky="w", pady=(10, 0))
-        self.interval_var = tk.StringVar(value=str(self.cfg["watch_interval_min"]))
-        sp = ttk.Spinbox(iv, from_=1, to=1440, width=6, textvariable=self.interval_var, command=self.save_settings)
-        sp.pack(side="left")
-        sp.bind("<FocusOut>", lambda e: self.save_settings())
-        ttk.Label(iv, text="minutes", style="Card.TLabel").pack(side="left", padx=6)
+        ttk.Checkbutton(st, text="Refuse remote force-pushes with no detected malware too",
+                        variable=self.forced_var, command=self.save_settings).pack(anchor="w")
         self.autostart_var = tk.BooleanVar(value=autostart.is_enabled())
-        ttk.Checkbutton(st, text="Start when the computer turns on (runs in the tray, no window)", variable=self.autostart_var,
-                        command=self.toggle_autostart).grid(row=6, column=1, sticky="w", pady=(10, 0))
+        ttk.Checkbutton(st, text="Start when the computer turns on (in the tray, no window)",
+                        variable=self.autostart_var, command=self.toggle_autostart).pack(anchor="w")
+        iv = ttk.Frame(st, style="Inner.TFrame")
+        iv.pack(anchor="w", pady=(px(8), 0))
+        ttk.Label(iv, text="Check watched repositories every", style="Card.TLabel").pack(side="left")
+        self.interval_var = tk.StringVar(value=str(self.cfg["watch_interval_min"]))
+        sp = ttk.Spinbox(iv, from_=1, to=1440, width=5, textvariable=self.interval_var, command=self.save_settings)
+        sp.pack(side="left", padx=px(8))
+        sp.bind("<FocusOut>", lambda e: self.save_settings())
+        ttk.Label(iv, text="minutes", style="Card.TLabel").pack(side="left")
 
-        info = self._card(tab)
+        info = ui.card(low, 18)
+        info.grid(row=0, column=1, sticky="new", padx=(px(6), 0))
         ttk.Label(info, text="Keep in mind", style="H.TLabel").pack(anchor="w")
-        help_lbl = ttk.Label(info, style="Muted.TLabel", justify="left", wraplength=900, text=(
-            "- Closing this window keeps it running in the background (watched repos are checked, alerts pop "
-            "up). 'Quit Git Protector' stops it. Git's push/fetch/pull/clone checks work even when it is closed.\n"
-            "- A stolen GitHub login lets someone push from their own computer; Git Protector stops those commits "
-            "reaching you. On GitHub, turn on 2FA and block force pushes to main to stop the push itself.\n"
-            "- It checks git traffic and files, not other network connections (that is a firewall's job). "
-            "Repos with their own core.hooksPath (husky) are marked in Repositories and still watched."
-        ))
-        help_lbl.pack(anchor="w", pady=(6, 0), fill="x")
-        info.bind("<Configure>", lambda e: help_lbl.configure(wraplength=max(400, e.width - 40)))
+        for text in ("Closing this window keeps it running in the tray. Git's push, fetch, pull and clone checks work "
+                     "even after you quit.",
+                     "A stolen GitHub login lets someone push from their own computer. Git Protector stops those "
+                     "commits reaching you; 2FA and blocking force pushes on GitHub stop the push itself.",
+                     "It checks git traffic and files, not other network connections. Repositories with their own "
+                     "hooks folder (husky) are marked in Repositories and still watched."):
+            ui.wrap(ttk.Label(info, text=text, style="Muted.TLabel", justify="left")).pack(fill="x", pady=(px(8), 0))
 
     def _tab_repos(self, nb):
-        tab = ttk.Frame(nb, padding=(0, 14, 0, 0))
-        nb.add(tab, text="Repositories")
+        tab = nb.add("Repositories", "Watched repositories are fetched regularly. Infected updates are refused.")
         bar = ttk.Frame(tab)
-        bar.pack(fill="x", pady=(0, 8))
+        bar.pack(fill="x", pady=(0, ui.px(12)))
         ttk.Button(bar, text="Add repository...", command=self.add_repo).pack(side="left")
-        ttk.Button(bar, text="Find repositories in folder...", command=self.find_repos).pack(side="left", padx=6)
+        ttk.Button(bar, text="Find in folder...", command=self.find_repos).pack(side="left", padx=ui.px(6))
         ttk.Button(bar, text="Remove", command=self.remove_repo).pack(side="left")
-        ttk.Button(bar, text="Check remotes now", style="Accent.TButton", command=self.check_now).pack(side="right")
-        ttk.Button(bar, text="Deep scan selected", command=self.scan_selected_repo).pack(side="right", padx=6)
-        self.watch_label = ttk.Label(tab, text="", foreground=MUTED)
-        self.watch_label.pack(anchor="w", pady=(0, 6))
-
-        cols = ("path", "remote", "status", "checked")
-        tv = ttk.Treeview(tab, columns=cols, show="headings", selectmode="extended")
-        for c, w, label in (("path", 330, "Repository"), ("remote", 320, "Remote"), ("status", 260, "Status"),
-                            ("checked", 80, "Checked")):
-            tv.heading(c, text=label)
-            tv.column(c, width=w, anchor="w")
+        self.check_btn = ttk.Button(bar, text="Check remotes now", style="Accent.TButton", command=self.check_now)
+        self.check_btn.pack(side="right")
+        ttk.Button(bar, text="Deep scan selected", command=self.scan_selected_repo).pack(side="right", padx=ui.px(6))
+        self.repo_panel = self._panel(tab)
+        tv = ui.Table(tab, (("path", 280, "Repository"), ("remote", 250, "Remote"), ("status", 260, "Status"),
+                            ("checked", 80, "Checked")), "No repositories yet.\nAdd one, or find all of them in a folder.",
+                      selectmode="extended")
         tv.tag_configure("blocked", foreground=RED)
         tv.tag_configure("warning", foreground=AMBER)
         tv.tag_configure("ok", foreground=GREEN)
-        tv.pack(fill="both", expand=True)
+        tv.box.pack(fill="both", expand=True)
         self.repo_tv = tv
 
     def _tab_scan(self, nb):
-        tab = ttk.Frame(nb, padding=(0, 14, 0, 0))
-        nb.add(tab, text="Scan folder")
+        tab = nb.add("Scan folder", "Check a project before you open it, for example a downloaded repository or a test task.")
         bar = ttk.Frame(tab)
-        bar.pack(fill="x", pady=(0, 8))
-        ttk.Label(bar, text="Check a project before you open it (for example a downloaded repo or a test task).").pack(side="left")
-        bar2 = ttk.Frame(tab)
-        bar2.pack(fill="x", pady=(0, 8))
+        bar.pack(fill="x", pady=(0, ui.px(12)))
         self.scan_path = tk.StringVar()
-        ttk.Entry(bar2, textvariable=self.scan_path).pack(side="left", fill="x", expand=True)
-        ttk.Button(bar2, text="Browse...", command=lambda: self.scan_path.set(
-            filedialog.askdirectory(title="Folder to scan") or self.scan_path.get())).pack(side="left", padx=6)
+        self.scan_btn = ttk.Button(bar, text="Scan", style="Accent.TButton", command=self.scan_folder)
+        self.scan_btn.pack(side="right")
         self.nm_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(bar2, text="include node_modules", variable=self.nm_var).pack(side="left", padx=6)
-        ttk.Button(bar2, text="Scan", style="Accent.TButton", command=self.scan_folder).pack(side="left")
-        self.scan_label = ttk.Label(tab, text="", foreground=MUTED)
-        self.scan_label.pack(anchor="w", pady=(0, 6))
-        self.scan_tv = self._findings_tree(tab, actions=lambda: self.scan_path.get().strip(),
+        ttk.Checkbutton(bar, text="Include node_modules", variable=self.nm_var, style="Page.TCheckbutton"
+                        ).pack(side="right", padx=ui.px(12))
+        ttk.Button(bar, text="Browse...", command=lambda: self.scan_path.set(
+            filedialog.askdirectory(title="Folder to scan") or self.scan_path.get())).pack(side="right", padx=(ui.px(6), 0))
+        ttk.Entry(bar, textvariable=self.scan_path).pack(side="left", fill="x", expand=True)
+        self.scan_panel = self._panel(tab)
+        self.scan_panel.message("Choose a folder, then click Scan.")
+        self.scan_tv = self._findings_tree(tab, self.scan_panel, actions=lambda: self.scan_path.get().strip(),
                                            after=self.scan_folder)
 
     def _tab_fullscan(self, nb):
-        tab = ttk.Frame(nb, padding=(0, 14, 0, 0))
-        nb.add(tab, text="Full scan")
+        tab = nb.add("Full scan", "Check the files in every folder on every drive, "
+                                  "editor settings and programs that start by themselves.")
         bar = ttk.Frame(tab)
-        bar.pack(fill="x", pady=(0, 6))
-        ttk.Label(bar, text="Check the whole computer: every drive, every git repository (and its GitHub branches), "
-                            "VS Code settings and programs that start automatically.").pack(side="left")
-        bar2 = ttk.Frame(tab)
-        bar2.pack(fill="x", pady=(0, 6))
-        self.fs_deep = tk.BooleanVar(value=False)
-        ttk.Radiobutton(bar2, text="Quick (skips node_modules / virtualenvs)", value=False,
-                        variable=self.fs_deep).pack(side="left")
-        ttk.Radiobutton(bar2, text="Deep (every file, slower)", value=True, variable=self.fs_deep).pack(side="left",
-                                                                                                         padx=12)
-        self.fs_stop_btn = ttk.Button(bar2, text="Stop", command=self.stop_fullscan, state="disabled")
+        bar.pack(fill="x", pady=(0, ui.px(12)))
+        self.fs_deep = tk.BooleanVar(value=True)
+        ttk.Radiobutton(bar, text="Whole computer (every folder)", value=True, variable=self.fs_deep,
+                        style="Page.TRadiobutton").pack(side="left")
+        ttk.Radiobutton(bar, text="Quick (projects and code only)", value=False, variable=self.fs_deep,
+                        style="Page.TRadiobutton").pack(side="left", padx=ui.px(14))
+        self.fs_stop_btn = ttk.Button(bar, text="Stop", command=self.stop_fullscan, state="disabled")
         self.fs_stop_btn.pack(side="right")
-        self.fs_start_btn = ttk.Button(bar2, text="Scan this computer", style="Accent.TButton",
+        self.fs_start_btn = ttk.Button(bar, text="Scan this computer", style="Accent.TButton",
                                        command=self.start_fullscan)
-        self.fs_start_btn.pack(side="right", padx=6)
-        self.fs_label = ttk.Label(tab, text=f"Drives: {', '.join(fullscan.default_roots())}", foreground=MUTED)
-        self.fs_label.pack(anchor="w", pady=(0, 6))
+        self.fs_start_btn.pack(side="right", padx=ui.px(6))
+        self.fs_panel = self._panel(tab)
+        self.fs_panel.message(f"Ready to scan {', '.join(fullscan.default_roots())}")
         abar = ttk.Frame(tab)
-        abar.pack(side="bottom", fill="x", pady=(8, 0))
-        ttk.Label(abar, text="Select rows (no selection = only known-malware matches; delete needs a selection):",
-                  foreground=MUTED).pack(side="left")
+        abar.pack(side="bottom", fill="x", pady=(ui.px(10), 0))
         self.fs_repos_btn = ttk.Button(abar, text="Watch all repositories found", command=self.watch_found_repos,
                                        state="disabled")
-        self.fs_repos_btn.pack(side="left", padx=8)
-        ttk.Button(abar, text="Delete permanently", command=lambda: self.fullscan_act("delete")).pack(side="right")
-        ttk.Button(abar, text="Quarantine", command=lambda: self.fullscan_act("quarantine")).pack(side="right", padx=6)
-        ttk.Button(abar, text="Clean automatically (recommended)", style="Accent.TButton",
-                   command=lambda: self.fullscan_act("auto")).pack(side="right")
-        self.fs_tv = self._findings_tree(tab)
+        self.fs_repos_btn.pack(side="left")
+        self._action_buttons(abar, self.fullscan_act)
+        note = ttk.Frame(tab)
+        note.pack(side="bottom", fill="x", pady=(ui.px(8), 0))
+        self.fs_tv = self._findings_tree(tab, self.fs_panel)
+        self.fs_tv.all_button(note).pack(side="left")
+        ttk.Label(note, text="With nothing selected, Clean and Quarantine act on known malware only.",
+                  style="Page.TLabel").pack(side="left", padx=ui.px(10))
         self.fs_cancel = threading.Event()
         self.fs_repos = []
 
+    def _action_buttons(self, bar, act):
+        ttk.Button(bar, text="Delete permanently", style="Danger.TButton", command=lambda: act("delete")).pack(side="right")
+        ttk.Button(bar, text="Quarantine", command=lambda: act("quarantine")).pack(side="right", padx=ui.px(6))
+        ttk.Button(bar, text="Clean automatically (recommended)", style="Accent.TButton",
+                   command=lambda: act("auto")).pack(side="right")
+
     def start_fullscan(self):
+        if str(self.fs_start_btn["state"]) == "disabled":
+            return
         self.fs_cancel.clear()
         self.fs_start_btn.configure(state="disabled")
         self.fs_stop_btn.configure(state="normal")
         self._fill_findings(self.fs_tv, [])
         deep = bool(self.fs_deep.get())
-        self.fs_started = time.time()
 
-        def work():
-            try:
-                res = fullscan.run(deep=deep, cancel=self.fs_cancel, extra_iocs=config.load()["extra_iocs"],
-                                   progress=lambda n, d, k: self.q.put(("fs_progress", n, d, k)))
-                self.q.put(("fs_done", res, None))
-            except Exception as exc:
-                self.q.put(("fs_done", None, str(exc)))
-        threading.Thread(target=work, daemon=True).start()
+        def always():
+            self.fs_start_btn.configure(state="normal")
+            self.fs_stop_btn.configure(state="disabled")
+
+        def work(job):
+            res = fullscan.run(deep=deep, cancel=self.fs_cancel, extra_iocs=config.load()["extra_iocs"], progress=job)
+
+            def done():
+                self.fs_repos = res.repos
+                self.fs_repos_btn.configure(state="normal" if res.repos else "disabled")
+                self._fill_findings(self.fs_tv, res.findings)
+                bad = [f for f in res.findings if f.severity in ("high", "critical")]
+                self.fs_panel.finish(
+                    job, f"{'Stopped early. ' if res.cancelled else ''}{ui.count(res.files, 'file')} read. "
+                         f"{ui.count(len(bad), 'high or critical finding')}."
+                         + (f" {res.errors:,} files or folders are locked by the system." if res.errors else "")
+                         + (f" {res.cloud:,} online-only files were not downloaded." if res.cloud else ""),
+                    RED if bad else AMBER if res.cancelled else GREEN, "stopped" if res.cancelled else "done")
+                config.append_event({"type": "scan", "message": f"Full computer scan: {len(bad)} high/critical",
+                                     "findings": [f.to_dict() for f in res.findings[:60]]})
+            return done
+        self.fs_job = self._run(self.fs_panel, "Scanning this computer", fullscan.STEPS, work, always=always)
 
     def stop_fullscan(self):
         self.fs_cancel.set()
-        self.fs_label.configure(text="Stopping...")
+        self.fs_job.title = "Stopping"
 
     def watch_found_repos(self):
         added = self._add_repos(self.fs_repos)
         messagebox.showinfo(APP_NAME, f"Added {len(added)} repositories to the watch list.")
 
     def fullscan_act(self, action):
-        from .rules import HIGH_CONFIDENCE_RULES
         tv = self.fs_tv
         chosen = [tv._gp[i] for i in tv.selection() if i in tv._gp]
         if not chosen:
             if action == "delete":
-                messagebox.showinfo(APP_NAME, "Select the rows to delete first. Permanent delete is never applied "
-                                              "to all findings at once.")
+                messagebox.showinfo(APP_NAME, "Select the rows to delete first, or click 'Select all'.")
                 return
             # One click acts only on findings that match known malware; heuristics need a human look.
             chosen = [f for f in tv._gp.values() if f.rule in HIGH_CONFIDENCE_RULES]
@@ -326,87 +344,78 @@ class App:
                                           "(GitHub) or startup findings. See the notes shown with them.")
             return
         title, explain = self.ACTION_TEXT[action]
-        listing = "\n".join(f"  {p}" for p in sorted({f.path for f in files})[:15])
-        ask = messagebox.askyesno if action != "delete" else messagebox.askokcancel
-        if not ask(APP_NAME, f"{title}: {len(files)} finding(s)\n\n{listing}\n\n{explain}\n\n"
-                             "Each file is checked again first; files that are clean now are left alone.",
-                   icon="warning" if action == "delete" else "question"):
+        paths = sorted({f.path for f in files})
+        if not ui.dialog(self.root, APP_NAME, f"{title}: {ui.count(len(paths), 'file')}?",
+                         f"{explain}{self._doubt(files)}\n\n"
+                         "Each file is checked again first; files that are clean now are left alone.",
+                         "\n".join(paths), ok=title, cancel="Cancel", danger=action == "delete"):
             return
 
-        def work():
-            try:
-                results = fullscan.act_on(files, action)
-                text = "\n\n".join(f"{root}\n{res.summary()}" for root, res in results)
-                self.q.put(("fs_acted", text, None))
-            except Exception as exc:
-                self.q.put(("fs_acted", None, str(exc)))
-        threading.Thread(target=work, daemon=True).start()
+        def work(job):
+            results = fullscan.act_on(files, action, job)
+
+            def done():
+                changed = sum(len(res.done) for _, res in results)
+                errors = sum(len(res.errors) for _, res in results)
+                self.fs_panel.finish(job, f"{title}: {changed} change(s)." + (f" {errors} failed." if errors else ""),
+                                     RED if errors else GREEN)
+                self.refresh_vault()
+                if ui.dialog(self.root, APP_NAME, f"{title}: finished", "Scan the computer again to confirm?",
+                             "\n\n".join(f"{root}\n{res.summary()}" for root, res in results),
+                             ok="Scan again", cancel="Close"):
+                    self.start_fullscan()
+            return done
+        self._run(self.fs_panel, title, remediate.STEPS, work, "projects")
 
     # ------------------------------------------------------------ GitHub
 
     def _tab_github(self, nb):
-        tab = ttk.Frame(nb, padding=(0, 14, 0, 0))
-        nb.add(tab, text="GitHub")
+        tab = nb.add("GitHub", "Find malware in every repository your account can reach, and remove it there.")
+        px = ui.px
         self.gh_client = self.gh_user = None
         self.gh_repos: dict = {}
         self.gh_hits: dict = {}
         self.gh_cancel = threading.Event()
         bar = ttk.Frame(tab)
-        bar.pack(fill="x", pady=(0, 6))
-        self.gh_login_btn = ttk.Button(bar, text="Connect with git's saved login", style="Accent.TButton",
+        bar.pack(fill="x", pady=(0, px(12)))
+        self.gh_login_btn = ttk.Button(bar, text="Connect with saved login", style="Accent.TButton",
                                        command=lambda: self.gh_connect(None))
         self.gh_login_btn.pack(side="left")
-        ttk.Label(bar, text="or paste a token:").pack(side="left", padx=(12, 6))
+        ttk.Label(bar, text="or paste a token", style="Page.TLabel").pack(side="left", padx=(px(12), px(6)))
         self.gh_token = tk.StringVar()
-        ttk.Entry(bar, textvariable=self.gh_token, show="*", width=28).pack(side="left")
+        ttk.Entry(bar, textvariable=self.gh_token, show="*", width=20).pack(side="left")
         self.gh_token_btn = ttk.Button(bar, text="Connect", command=lambda: self.gh_connect(self.gh_token.get()))
-        self.gh_token_btn.pack(side="left", padx=6)
+        self.gh_token_btn.pack(side="left", padx=px(6))
         self.gh_stop_btn = ttk.Button(bar, text="Stop", command=self.gh_cancel.set, state="disabled")
         self.gh_stop_btn.pack(side="right")
         self.gh_scan_btn = ttk.Button(bar, text="Scan all repositories", style="Accent.TButton",
                                       command=self.gh_scan, state="disabled")
-        self.gh_scan_btn.pack(side="right", padx=6)
-        self.gh_label = ttk.Label(tab, foreground=MUTED, text="Not connected. The token is kept in memory only. A pasted "
-                                  "token needs the 'repo' and 'workflow' permissions.")
-        self.gh_label.pack(anchor="w", pady=(0, 6))
+        self.gh_scan_btn.pack(side="right", padx=px(6))
+        self.gh_panel = self._panel(tab)
+        self.gh_panel.message("Not connected. The token is kept in memory only. A pasted token needs the 'repo' and "
+                              "'workflow' permissions.")
         low = ttk.Frame(tab)
-        low.pack(side="bottom", fill="x", pady=(8, 0))
-        ttk.Label(low, text="Select rows, or none for all known malware.", foreground=MUTED).pack(side="left")
+        low.pack(side="bottom", fill="x", pady=(px(10), 0))
         self.gh_clean_btn = ttk.Button(low, text="Remove from GitHub", style="Accent.TButton", command=self.gh_clean,
                                        state="disabled")
         self.gh_clean_btn.pack(side="right")
         self.gh_history = tk.BooleanVar(value=False)
-        ttk.Checkbutton(low, text="Also remove from old commits (rewrites history)",
-                        variable=self.gh_history).pack(side="right", padx=8)
-        cols = ("repo", "branch", "where", "sev", "file", "what")
-        tv = ttk.Treeview(tab, columns=cols, show="headings", selectmode="extended")
-        for c, w, label in (("repo", 220, "Repository"), ("branch", 90, "Branch"), ("where", 110, "Where"),
-                            ("sev", 80, "Severity"), ("file", 200, "File"), ("what", 360, "What")):
-            tv.heading(c, text=label)
-            tv.column(c, width=w, anchor="w")
+        ttk.Checkbutton(low, text="Also remove from old commits (rewrites history)", style="Page.TCheckbutton",
+                        variable=self.gh_history).pack(side="right", padx=px(10))
+        tv = ui.Table(tab, (("repo", 190, "Repository"), ("branch", 80, "Branch"), ("where", 110, "Where"),
+                            ("sev", 80, "Severity"), ("file", 180, "File"), ("what", 260, "What")),
+                      "No findings to show.", selectmode="extended")
         for sev, color in SEV_COLORS.items():
             tv.tag_configure(sev, foreground=color)
-        tv.pack(fill="both", expand=True)
+        tv.box.pack(fill="both", expand=True)
+        tv.all_button(low).pack(side="left")
+        ttk.Label(low, text="Nothing selected = all known malware.", style="Page.TLabel").pack(side="left", padx=px(10))
         self.gh_tv = tv
 
-    def _gh_run(self, work, text):
-        """Run ``work`` in a thread. It returns a function to call on the UI thread when done."""
-        self.gh_label.configure(text=text, foreground=MUTED)
+    def _gh_run(self, title, steps, work, unit=""):
         self.gh_cancel.clear()
         self._gh_buttons(busy=True)
-
-        def run():
-            try:
-                done = work()
-            except Exception as exc:
-                error = str(exc)
-                def done():
-                    self.gh_label.configure(text=error, foreground=RED)
-            def finish():
-                self._gh_buttons(busy=False)
-                done()
-            self.q.put(("call", finish))
-        threading.Thread(target=run, daemon=True).start()
+        self._run(self.gh_panel, title, steps, work, unit, always=lambda: self._gh_buttons(busy=False))
 
     def _gh_buttons(self, busy):
         def state(on):
@@ -420,18 +429,22 @@ class App:
     def gh_connect(self, token):
         self.gh_token.set("")
 
-        def work():
+        def work(job):
+            job.step("login")
             client = github.Client(token if token is not None else github.saved_token())
-            user, repos = client.user(), client.repos()
+            user = client.user()
+            job.step("list")
+            repos = client.repos()
+            job.step("list", len(repos), len(repos))
 
             def done():
                 self.gh_client, self.gh_user = client, user
                 self.gh_repos = {r["full_name"]: r for r in repos}
                 self._gh_show([])
-                self.gh_label.configure(text=f"Connected as {user['login']}: {len(repos)} repositories, including "
-                                             "shared and organization ones.", foreground=GREEN)
+                self.gh_panel.finish(job, f"Connected as {user['login']}: {ui.count(len(repos), 'repository', 'repositories')}, "
+                                          "including shared and organization ones.")
             return done
-        self._gh_run(work, "Connecting to GitHub...")
+        self._gh_run("Connecting to GitHub", [("login", "Sign in", 1), ("list", "List repositories", 2)], work)
 
     def _gh_show(self, hits):
         tv = self.gh_tv
@@ -446,26 +459,24 @@ class App:
         client, repos = self.gh_client, [r for n, r in self.gh_repos.items() if only is None or n in only]
         kept = [h for h in self.gh_hits.values() if only is not None and h.repo not in only]
 
-        def progress(n, total, name, k):
-            text = f"Scanning {n + 1} of {total}: {name}. {k} finding(s) so far."
-            self.q.put(("call", lambda: self.gh_label.configure(text=text)))
-
-        def work():
-            res = github.scan_all(client, repos, config.load()["extra_iocs"], self.gh_cancel, progress)
+        def work(job):
+            res = github.scan_all(client, repos, config.load()["extra_iocs"], self.gh_cancel, job)
 
             def done():
                 hits = kept + res.hits
                 self._gh_show(hits)
                 known = len({(h.repo, h.finding.path) for h in hits if h.known})
-                self.gh_label.configure(
-                    text=f"{'Stopped early. ' if res.cancelled else ''}{res.repos} repositories scanned. {len(hits)} "
-                         f"finding(s); {known} file(s) match known malware."
+                self.gh_panel.finish(
+                    job, f"{'Stopped early. ' if res.cancelled else ''}"
+                         f"{ui.count(res.repos, 'repository', 'repositories')} scanned. {ui.count(len(hits), 'finding')}; "
+                         f"{ui.count(known, 'file')} with known malware."
                          + (f" {len(res.errors)} could not be scanned." if res.errors else ""),
-                    foreground=RED if known else AMBER if hits or res.errors or res.cancelled else GREEN)
+                    RED if known else AMBER if hits or res.errors or res.cancelled else GREEN,
+                    "stopped" if res.cancelled else "done")
                 if res.errors or res.notes:
-                    messagebox.showwarning(APP_NAME, "Not fully scanned:\n\n" + "\n".join((res.errors + res.notes)[:20]))
+                    ui.dialog(self.root, APP_NAME, "Not fully scanned", details="\n".join(res.errors + res.notes))
             return done
-        self._gh_run(work, "Scanning...")
+        self._gh_run("Scanning GitHub", github.SCAN_STEPS, work, "repositories")
 
     def gh_clean(self):
         history = bool(self.gh_history.get())
@@ -479,66 +490,56 @@ class App:
         client, user, me = self.gh_client, self.gh_user, self.gh_user["login"].lower()
         names = sorted({f"{r} ({b})" for r, b in jobs})
         others = sorted({r for r, _ in jobs if r.split("/")[0].lower() != me})
-        text = (f"Remove malware from {len(jobs)} branch(es) on GitHub?\n\n"
-                + "\n".join(f"  {n}" for n in names[:15])
-                + (f"\n  ... and {len(names) - 15} more" if len(names) > 15 else "") + "\n\n")
+        details, text = "Branches:\n" + "\n".join(names), ""
         if chosen:
-            files = sorted({h.finding.path for h in chosen})
-            text += "Selected files: " + ", ".join(files[:10]) + (" ..." if len(files) > 10 else "") + "\n\n"
+            details += "\n\nSelected files:\n" + "\n".join(sorted({h.finding.path for h in chosen}))
         if history:
             text += ("This REWRITES the history of these branches with a force-push. A backup of each one is saved on "
                      "this computer first. Everyone else with a copy must reset it afterwards.")
         else:
             text += "This adds a new commit without the malware. Old commits are not changed."
+        text += " An infected .vscode folder is removed completely, including your own settings in it."
         text += " The push can start your GitHub Actions and deployments."
         if others:
             text += f"\n\nNot owned by you: {', '.join(others[:8])}{' ...' if len(others) > 8 else ''}"
-        if not messagebox.askokcancel(APP_NAME, text, icon="warning"):
+        if not ui.dialog(self.root, APP_NAME, f"Remove malware from {len(jobs)} branch(es) on GitHub?", text, details,
+                         ok="Remove malware", cancel="Cancel", danger=True):
             return
 
-        def work():
-            lines, iocs = [], config.load()["extra_iocs"]
-            for (repo, branch), (sha, paths) in jobs.items():
-                if self.gh_cancel.is_set():
-                    lines.append("Stopped. The remaining branches were not changed.")
-                    break
-                msg = f"Cleaning {repo} ({branch})..."
-                self.q.put(("call", lambda m=msg: self.gh_label.configure(text=m)))
-                res = github.clean_branch(client, self.gh_repos[repo], branch, sha, user, paths, history, iocs)
-                lines.append(f"{repo} ({branch})\n{res.summary()}")
+        def work(job):
+            results = github.clean_all(client, self.gh_repos, jobs, user, history, config.load()["extra_iocs"],
+                                       self.gh_cancel, job)
+            lines = [f"{repo} ({branch})\n{res.summary()}" for (repo, branch), res in results]
+            errors = sum(bool(res.errors) for _, res in results)
 
             def done():
+                self.gh_panel.finish(job, "Clean-up finished." if not errors else f"{errors} branch(es) could not be "
+                                     "cleaned.", RED if errors else GREEN)
                 self._gh_result("\n\n".join(lines) + "\n\n" + github.AFTER_NOTE)
                 self.gh_scan(only={r for r, _ in jobs})
             return done
-        self._gh_run(work, "Cleaning...")
+        self._gh_run("Removing malware from GitHub", github.CLEAN_STEPS, work, "branches")
 
     def _gh_result(self, text):
-        win = tk.Toplevel(self.root)
+        win = tk.Toplevel(self.root, bg=BG)
         win.title(f"{APP_NAME} - GitHub clean-up")
-        win.geometry("820x460")
-        ttk.Button(win, text="Close", command=win.destroy).pack(side="bottom", pady=8)
-        box = tk.Text(win, wrap="word", font=self.font, padx=12, pady=12, relief="flat")
+        win.geometry(f"{ui.px(820)}x{ui.px(460)}")
+        ttk.Button(win, text="Close", command=win.destroy).pack(side="bottom", pady=ui.px(10))
+        box = tk.Text(win, wrap="word", font=self.font, padx=ui.px(16), pady=ui.px(14), relief="flat", bg=ui.CARD, fg=TEXT)
         box.insert("1.0", text)
         box.configure(state="disabled")
         box.pack(fill="both", expand=True)
 
     def _tab_quarantine(self, nb):
-        tab = ttk.Frame(nb, padding=(0, 14, 0, 0))
-        nb.add(tab, text="Quarantine")
+        tab = nb.add("Quarantine", "Isolated files. They cannot run here. Restore puts them back exactly as they were.")
         bar = ttk.Frame(tab)
-        bar.pack(fill="x", pady=(0, 8))
-        ttk.Label(bar, text="Isolated files. They cannot run here. Restore puts them back exactly as they were.",
-                  foreground=MUTED).pack(side="left")
-        ttk.Button(bar, text="Delete permanently", command=self.purge_selected).pack(side="right")
-        ttk.Button(bar, text="Restore", command=self.restore_selected).pack(side="right", padx=6)
-        cols = ("time", "folder", "files", "reason")
-        tv = ttk.Treeview(tab, columns=cols, show="headings")
-        for c, w, label in (("time", 140, "Time"), ("folder", 330, "Folder"), ("files", 380, "Files"),
-                            ("reason", 140, "Action")):
-            tv.heading(c, text=label)
-            tv.column(c, width=w, anchor="w")
-        tv.pack(fill="both", expand=True)
+        bar.pack(side="bottom", fill="x", pady=(ui.px(10), 0))
+        ttk.Button(bar, text="Delete permanently", style="Danger.TButton", command=self.purge_selected).pack(side="right")
+        ttk.Button(bar, text="Restore", command=self.restore_selected).pack(side="right", padx=ui.px(6))
+        tv = ui.Table(tab, (("time", 140, "Time"), ("folder", 280, "Folder"), ("files", 340, "Files"),
+                            ("reason", 140, "Action")), "Nothing is in quarantine.")
+        tv.box.pack(fill="both", expand=True)
+        tv.all_button(bar).pack(side="left")
         self.vault_tv = tv
         self.refresh_vault()
 
@@ -552,6 +553,7 @@ class App:
         for m in entries:
             files = ", ".join(i["path"] for i in m["items"])
             tv.insert("", "end", iid=m["id"], values=(m["time"], m["root"], files[:300], m.get("reason", "")))
+        self.tiles["vault"].configure(text=len(entries))
 
     def restore_selected(self):
         sel = self.vault_tv.selection()
@@ -561,7 +563,7 @@ class App:
                                              "imports that were made harmless are restored too."):
             return
         out = [remediate.restore(i).summary() for i in sel]
-        messagebox.showinfo(APP_NAME, "\n\n".join(out))
+        ui.dialog(self.root, APP_NAME, "Restore finished", details="\n\n".join(out))
         self.refresh_vault()
 
     def purge_selected(self):
@@ -577,50 +579,41 @@ class App:
         self.refresh_vault()
 
     def _tab_activity(self, nb):
-        tab = ttk.Frame(nb, padding=(0, 14, 0, 0))
-        nb.add(tab, text="Activity")
+        tab = nb.add("Activity", "Every blocked push, blocked incoming update and warning. Double-click a row for details.")
         bar = ttk.Frame(tab)
-        bar.pack(fill="x", pady=(0, 8))
-        ttk.Label(bar, text="Every blocked push, blocked incoming update and warning. Double-click for details.",
-                  foreground=MUTED).pack(side="left")
-        ttk.Button(bar, text="Clear", command=self.clear_activity).pack(side="right")
-        cols = ("time", "event", "repo", "detail")
-        tv = ttk.Treeview(tab, columns=cols, show="headings")
-        for c, w, label in (("time", 140, "Time"), ("event", 190, "Event"), ("repo", 330, "Repository"),
-                            ("detail", 320, "Details")):
-            tv.heading(c, text=label)
-            tv.column(c, width=w, anchor="w")
+        bar.pack(side="bottom", fill="x", pady=(ui.px(10), 0))
+        ttk.Button(bar, text="Clear the list", command=self.clear_activity).pack(side="right")
+        tv = ui.Table(tab, (("time", 140, "Time"), ("event", 190, "Event"), ("repo", 280, "Repository"),
+                            ("detail", 300, "Details")), "Nothing has happened yet.")
         tv.tag_configure("alert", foreground=RED)
         tv.tag_configure("warn", foreground=AMBER)
-        tv.pack(fill="both", expand=True)
+        tv.box.pack(fill="both", expand=True)
         tv.bind("<Double-1>", self.show_event)
         self.event_tv = tv
         self.event_data: dict[str, dict] = {}
 
-    def _findings_tree(self, parent, actions=None, after=None):
+    def _count_blocked(self):
+        n = sum(ev.get("type") in ("push_blocked", "fetch_blocked") for ev in self.event_data.values())
+        self.tiles["blocked"].configure(text=n, foreground=RED if n else TEXT)
+
+    def _findings_tree(self, parent, panel, actions=None, after=None):
         """Findings table. ``actions``: callable returning the folder the paths are relative to
         (enables the Clean / Quarantine / Delete buttons); ``after`` runs when an action finished."""
         if actions:
             bar = ttk.Frame(parent)
-            bar.pack(side="bottom", fill="x", pady=(8, 0))
-            ttk.Label(bar, text="Select rows, or none for every high/critical finding:", foreground=MUTED).pack(side="left")
-        cols = ("sev", "file", "what", "snippet")
-        tv = ttk.Treeview(parent, columns=cols, show="headings")
+            bar.pack(side="bottom", fill="x", pady=(ui.px(10), 0))
+            self._action_buttons(bar, lambda action: self._act(tv, panel, actions(), action, after))
+        tv = ui.Table(parent, (("sev", 80, "Severity"), ("file", 310, "File"), ("what", 330, "What"),
+                               ("snippet", 180, "Code")), "No findings to show.")
         tv._gp = {}
         if actions:
-            ttk.Button(bar, text="Delete permanently", command=lambda: self._act(tv, actions(), "delete", after)
-                       ).pack(side="right")
-            ttk.Button(bar, text="Quarantine", command=lambda: self._act(tv, actions(), "quarantine", after)
-                       ).pack(side="right", padx=6)
-            ttk.Button(bar, text="Clean automatically (recommended)", style="Accent.TButton",
-                       command=lambda: self._act(tv, actions(), "auto", after)).pack(side="right")
-        for c, w, label in (("sev", 80, "Severity"), ("file", 230, "File"), ("what", 400, "What"),
-                            ("snippet", 290, "Code")):
-            tv.heading(c, text=label)
-            tv.column(c, width=w, anchor="w", stretch=c != "sev")
+            tv.all_button(bar).pack(side="left")
+            ttk.Label(bar, text="Nothing selected = all high and critical.", style="Page.TLabel"
+                      ).pack(side="left", padx=ui.px(10))
+        tv.column("sev", stretch=False)
         for sev, color in SEV_COLORS.items():
             tv.tag_configure(sev, foreground=color)
-        tv.pack(fill="both", expand=True)
+        tv.box.pack(fill="both", expand=True)
         tv.bind("<Double-1>", lambda e: self._finding_detail(tv))
         return tv
 
@@ -628,12 +621,14 @@ class App:
         sel = tv.selection()
         if sel:
             sev, where, what, code = tv.item(sel[0], "values")
-            messagebox.showinfo(APP_NAME, f"{sev}: {what}\n\nFile: {where}\n\n{code}", parent=tv.winfo_toplevel())
+            f = tv._gp[sel[0]]
+            where = where.replace(ui.tail(f.path), f.path)
+            ui.dialog(tv, APP_NAME, f"{sev}: {what}", f"File: {where}", str(code))
 
     def _fill_findings(self, tv, findings):
         tv.delete(*tv.get_children())
         for f in findings:
-            where = f.path + (f":{f.line}" if f.line else "") + (f" @{f.commit[:8]}" if f.commit else "")
+            where = ui.tail(f.path) + (f":{f.line}" if f.line else "") + (f" @{f.commit[:8]}" if f.commit else "")
             if f.location == "startup":
                 where = "[startup] " + where
             elif f.location.startswith("commit:"):
@@ -652,21 +647,30 @@ class App:
                  "entries are removed. Other flagged files move to quarantine. Imports of removed Python code "
                  "are made harmless so the project still starts. Everything can be restored from the Quarantine tab."),
         "quarantine": ("Quarantine",
-                       "The files move to the quarantine vault and can no longer run or be imported. Imports of "
+                       "The files move to the quarantine vault and can no longer run or be imported. If one is "
+                       "in a project's .vscode folder, that whole folder moves too, including your own settings in it. Imports of "
                        "removed Python code are made harmless. You can restore them from the Quarantine tab."),
         "delete": ("Delete permanently",
-                   "The files are deleted and CANNOT be restored. Imports of removed Python code are made "
+                   "The files are deleted and CANNOT be restored. If one is in a project's .vscode folder, that "
+                   "whole folder is deleted, including your own settings in it. Imports of removed Python code are made "
                    "harmless so the project still starts."),
     }
 
-    def _act(self, tv, root, action, after=None):
+    @staticmethod
+    def _doubt(findings) -> str:
+        """Warn when the choice includes files that only look suspicious."""
+        known = {f.path for f in findings if f.rule in HIGH_CONFIDENCE_RULES}
+        n = len({f.path for f in findings} - known)
+        return (f"\n\nBe careful: {ui.count(n, 'file')} here only LOOKS suspicious and may be a false alarm."
+                if n == 1 else f"\n\nBe careful: {n:,} files here only LOOK suspicious and may be false alarms." if n else "")
+
+    def _act(self, tv, panel, root, action, after=None):
         if not root or not os.path.isdir(root):
             messagebox.showwarning(APP_NAME, "The folder these findings belong to is not available.", parent=tv)
             return
         chosen = [tv._gp[i] for i in tv.selection() if i in tv._gp]
         if not chosen and action == "delete":
-            messagebox.showinfo(APP_NAME, "Select the rows to delete first. Permanent delete is never applied to "
-                                          "all findings at once.", parent=tv)
+            messagebox.showinfo(APP_NAME, "Select the rows to delete first, or click 'Select all'.", parent=tv)
             return
         if not chosen:
             chosen = [f for f in tv._gp.values() if f.severity in ("high", "critical")]
@@ -682,20 +686,23 @@ class App:
             messagebox.showinfo(APP_NAME, "There is nothing to clean.", parent=tv)
             return
         title, explain = self.ACTION_TEXT[action]
-        listing = "\n".join(f"  {p}" for p in paths[:15]) + (f"\n  ... and {len(paths) - 15} more" if len(paths) > 15 else "")
-        ask = messagebox.askyesno if action != "delete" else messagebox.askokcancel
-        icon = "warning" if action == "delete" else "question"
-        if not ask(APP_NAME, f"{title}: {len(paths)} file(s) in\n{root}\n\n{listing}\n\n{explain}", icon=icon,
-                   parent=tv):
+        if not ui.dialog(tv, APP_NAME, f"{title}: {ui.count(len(paths), 'file')}?",
+                         f"In {root}\n\n{explain}{self._doubt(chosen)}", "\n".join(paths),
+                         ok=title, cancel="Cancel", danger=action == "delete"):
             return
 
-        def work():
-            try:
-                res = remediate.act(root, paths, action, reason=title)
-                self.q.put(("acted", res, after))
-            except Exception as exc:  # never take the app down
-                self.q.put(("acted", None, str(exc)))
-        threading.Thread(target=work, daemon=True).start()
+        def work(job):
+            res = remediate.act(root, paths, action, reason=title, progress=job)
+
+            def done():
+                panel.finish(job, f"{title}: {len(res.done)} change(s)."
+                             + (f" {len(res.errors)} failed." if res.errors else ""), RED if res.errors else GREEN)
+                self.refresh_vault()
+                ui.dialog(self.root, APP_NAME, f"{title}: finished", details=res.summary())
+                if after:
+                    after()
+            return done
+        self._run(panel, title, remediate.STEPS, work)
 
     # ------------------------------------------------------------ protection
 
@@ -705,9 +712,9 @@ class App:
         except Exception as exc:  # git missing
             st = {"active": False, "hooks_path": None, "scanner": False, "error": str(exc)}
         on = st["active"]
-        self.pill.configure(text="PROTECTED" if on else "NOT PROTECTED", bg=GREEN if on else RED)
-        self.status_title.configure(text="Protection is on for every git repository on this account" if on
-                                    else "Protection is off")
+        self.pill.configure(text="Protected" if on else "Not protected", bg=GREEN if on else RED)
+        self.status_icon.configure(image=(self.hero_icon or "") if on else self.warn_icon)
+        self.status_title.configure(text="Protection is on" if on else "Protection is off")
         lines = []
         if on:
             lines.append("Pushes are scanned before they leave this computer (pre-push).")
@@ -718,11 +725,11 @@ class App:
             lines.append(f"Your global git hooks folder is {st['hooks_path']}. Turning protection on keeps it working.")
         else:
             lines.append("Turn it on to scan every push, fetch, pull and clone.")
-        n = len(self.cfg["watch_repos"])
-        lines.append(f"Watching {n} repositor{'y' if n == 1 else 'ies'} every {self.cfg['watch_interval_min']} min. "
-                     f"Last check: {self.last_watch}.")
+        self.tiles["watched"].configure(text=len(self.cfg["watch_repos"]))
+        self.tiles["last"].configure(text=self.last_watch.capitalize())
         self.status_lines.configure(text="\n".join(lines))
-        self.toggle_btn.configure(text="Turn protection off" if on else "Turn protection on")
+        self.toggle_btn.configure(text="Turn protection off" if on else "Turn protection on",
+                                  style="Card.TButton" if on else "Card.Accent.TButton")
         self.protected = on
         if self.tray:
             self.tray.update(on, autostart.is_enabled())
@@ -751,6 +758,8 @@ class App:
     def quit_app(self):
         if messagebox.askyesno(APP_NAME, "Quit Git Protector? Watched repositories will no longer be checked "
                                          "until you open it again. Git's push/pull checks keep working."):
+            self.fs_cancel.set()  # running scans would keep the program alive
+            self.gh_cancel.set()
             if self.tray:
                 self.tray.stop()
             self.root.destroy()
@@ -807,6 +816,7 @@ class App:
 
     def refresh_repos(self):
         tv = self.repo_tv
+        selected = tv.selection()
         tv.delete(*tv.get_children())
         for path in self.cfg["watch_repos"]:
             info = self.repo_state.get(path, {})
@@ -817,25 +827,47 @@ class App:
                 status = f"Own hooks folder ({desc['override']}); watcher only. " + status
             tag = {"blocked": "blocked", "warning": "warning", "error": "warning", "missing": "warning",
                    "ok": "ok"}.get(result.get("status"), "")
-            tv.insert("", "end", iid=path, values=(path, desc.get("remote", ""), status, result.get("time", "")),
+            tv.insert("", "end", iid=path, values=(ui.tail(path, 38), desc.get("remote", ""), status, result.get("time", "")),
                       tags=(tag,))
-        self.watch_label.configure(text=f"{len(self.cfg['watch_repos'])} watched. The watcher fetches each one every "
-                                        f"{self.cfg['watch_interval_min']} min and refuses infected updates.")
+        tv.selection_set([p for p in selected if tv.exists(p)])
+        self._repo_line()
 
-    def _add_repos(self, paths):
+    def _add_repos(self, paths, then=lambda: None):
+        """Watch these repositories and scan what is already in them; ``then`` runs after that."""
         self.cfg = config.load()
         added = [p for p in paths if p not in self.cfg["watch_repos"]]
         self.cfg["watch_repos"].extend(added)
         config.save(self.cfg)
-        def work(p):
-            self.q.put(("desc", p, watcher.describe(p)))
-            found = watcher.scan_local(p)
-            if found:
-                self.q.put(("result", p, found))
-        for p in added:
-            threading.Thread(target=work, args=(p,), daemon=True).start()
         self.refresh_repos()
         self.refresh_status()
+        if not added:
+            return added
+
+        def work(job):
+            infected, count, lock = [], [0], threading.Lock()
+
+            def one(p):
+                self.q.put(("desc", p, watcher.describe(p)))
+                found = watcher.scan_local(p)
+                if found:
+                    self.q.put(("result", p, found))
+                with lock:
+                    count[0] += 1
+                    if found and found["status"] == "blocked":
+                        infected.append(p)
+                        job.found(len(infected))
+                    job.step("scan", count[0], len(added), p)
+            job.step("scan", 0, len(added))
+            with ThreadPoolExecutor(4) as pool:
+                list(pool.map(one, added))
+
+            def done():
+                self.last_result = (f"{len(added)} added, {len(infected)} with malware.", RED if infected else GREEN)
+                self.repo_panel.finish(job, *self.last_result)
+                self._repo_line()
+                then()
+            return done
+        self._run(self.repo_panel, "Scanning the new repositories", [("scan", "Scan new repositories", 1)], work)
         return added
 
     def add_repo(self):
@@ -846,18 +878,23 @@ class App:
         if not os.path.exists(os.path.join(path, ".git")):
             messagebox.showwarning(APP_NAME, "That folder is not a git repository (no .git folder).")
             return
-        self._add_repos([path])
-        self.check_now()
+        self._add_repos([path], then=self.check_now)
 
     def find_repos(self):
         root = filedialog.askdirectory(title="Folder that contains your projects")
         if not root:
             return
 
-        def work():
-            found = _find_repos(root)
-            self.q.put(("found", found))
-        threading.Thread(target=work, daemon=True).start()
+        def work(job):
+            found = _find_repos(root, job)
+
+            def done():
+                self.last_result = (f"{len(found)} repositories found.", MUTED)
+                self.repo_panel.finish(job, *self.last_result)
+                added = self._add_repos(found, then=self.check_now)
+                messagebox.showinfo(APP_NAME, f"Found {len(found)} repositories, added {len(added)} to the watch list.")
+            return done
+        self._run(self.repo_panel, "Looking for repositories", [("find", "Look in folders", 1)], work)
 
     def remove_repo(self):
         sel = self.repo_tv.selection()
@@ -869,8 +906,14 @@ class App:
         self.refresh_repos()
         self.refresh_status()
 
+    def _repo_line(self):
+        n = len(self.cfg["watch_repos"])
+        text, color = self.last_result
+        self.repo_panel.message((f"{n} watched, checked every {self.cfg['watch_interval_min']} minutes. {text}" if n
+                                 else "Nothing is watched yet.").strip(), color if n else MUTED)
+
     def check_now(self):
-        self.watch_label.configure(text="Checking remotes...")
+        self.check_btn.configure(state="disabled")
         self.wake.set()
 
     def scan_selected_repo(self):
@@ -879,15 +922,23 @@ class App:
             messagebox.showinfo(APP_NAME, "Select a repository first.")
             return
         path = sel[0]
-        self.watch_label.configure(text=f"Deep scanning {path} ...")
 
-        def work():
-            try:
-                report = scanner.scan_repo(path, config.load()["extra_iocs"])
-                self.q.put(("repo_scan", path, report, None))
-            except Exception as exc:
-                self.q.put(("repo_scan", path, None, str(exc)))
-        threading.Thread(target=work, daemon=True).start()
+        def work(job):
+            report = scanner.scan_repo(path, config.load()["extra_iocs"], job)
+
+            def done():
+                self.last_result = (f"Deep scan of {os.path.basename(path)}: {ui.count(len(report.findings), 'finding')} in "
+                                    f"{ui.count(report.scanned, 'file')}.", RED if report.at_least("high") else
+                                    AMBER if report.findings else GREEN)
+                self.repo_panel.finish(job, *self.last_result)
+                self._repo_line()
+                if report.findings:
+                    _, remote = scanner.split_by_location(report)
+                    self._event_window({"type": "scan", "repo": path, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                        "findings": [f.to_dict() for f in report.findings],
+                                        "remote_branches": sorted(remote)})
+            return done
+        self._run(self.repo_panel, f"Deep scan of {path}", scanner.REPO_STEPS, work)
 
     def _watch_loop(self):
         for p in list(self.cfg["watch_repos"]):
@@ -898,14 +949,24 @@ class App:
             if not self.wake.is_set() and time.time() < next_run:
                 continue
             self.wake.clear()
+            job = progress.Tracker("Checking watched repositories", [("self", "Check this app", 1),
+                                                                     ("repos", "Check remotes", 9)])
+            self.q.put(("call", lambda job=job: (self.check_btn.configure(state="disabled"), self.repo_panel.start(job))))
+            job.step("self")
             try:
                 selfcheck.report(selfcheck.check())
             except Exception as exc:  # git missing: shown on the Protection tab
                 config.append_event({"type": "error", "message": f"Self-check failed: {exc}"})
             cfg = config.load()
-            for repo in list(cfg["watch_repos"]):
-                self.q.put(("result", repo, watcher.check_repo(repo)))
-            self.q.put(("watched", time.strftime("%H:%M")))
+            repos, states = list(cfg["watch_repos"]), []
+            for i, repo in enumerate(repos):
+                job.step("repos", i, len(repos), repo)
+                result = watcher.check_repo(repo)
+                states.append(result["status"])
+                job.found(states.count("blocked"))
+                self.q.put(("result", repo, result))
+            job.step("repos", len(repos), len(repos))
+            self.q.put(("watched", time.strftime("%H:%M"), job, states))
             next_run = time.time() + cfg["watch_interval_min"] * 60
 
     # ------------------------------------------------------------ scan folder
@@ -915,14 +976,52 @@ class App:
         if not path or not os.path.isdir(path):
             messagebox.showwarning(APP_NAME, "Choose a folder to scan.")
             return
-        self.scan_label.configure(text="Scanning...")
+        self.scan_btn.configure(state="disabled")
         nm = bool(self.nm_var.get())
 
-        def work():
+        def work(job):
             report = scanner.scan_worktree(path, include_node_modules=nm, extra_iocs=config.load()["extra_iocs"],
-                                           progress=lambda n: self.q.put(("scan_progress", n)))
-            self.q.put(("scan_done", report))
-        threading.Thread(target=work, daemon=True).start()
+                                           progress=job)
+
+            def done():
+                self._fill_findings(self.scan_tv, report.findings)
+                note = " It stopped at the file limit." if report.truncated else ""
+                worst = f" The worst is {report.worst}." if report.findings else ""
+                self.scan_panel.finish(job, f"{ui.count(report.scanned, 'file')} scanned. "
+                                            f"{ui.count(len(report.findings), 'finding')}."
+                                            f"{worst}{note}",
+                                       SEV_COLORS.get(report.worst, AMBER if report.truncated else GREEN))
+            return done
+        self._run(self.scan_panel, f"Scanning {path}", scanner.FOLDER_STEPS, work,
+                  always=lambda: self.scan_btn.configure(state="normal"))
+
+    def _live_result(self, win, tv, panel, job, repo, rep):
+        """Show what a repository contains now, in the window of an older event."""
+        _, remote = scanner.split_by_location(rep)
+        bad_local = [f for f in rep.findings if not f.location and f.severity in ("high", "critical")]
+        stamp = time.strftime("%H:%M:%S")
+        if bad_local:
+            text, status = f"Now ({stamp}): {len(bad_local)} problem(s) in your files.", "blocked"
+        elif remote:
+            text, status = (f"Now ({stamp}): your files are clean. Still infected: {', '.join(remote)} (remote branch, "
+                            "fix on GitHub)."), "warning"
+        elif any(f.location.startswith("commit:") for f in rep.findings):
+            text, status = (f"Now ({stamp}): your files are clean. The removed files are still in your last commit: "
+                            "commit the change (git add -A, git commit) to finish."), "warning"
+        else:
+            text, status = f"Now ({stamp}): nothing found. All clean.", "ok"
+        message = {"blocked": "Malware in your files", "ok": "Clean",
+                   "warning": (f"Your files clean; {', '.join(remote)} infected" if remote
+                               else "Files cleaned; commit the change")}[status]
+        self.repo_state.setdefault(repo, {})["result"] = {"status": status, "message": message, "time": stamp}
+        self.refresh_repos()
+        if not win.winfo_exists():
+            return
+        color = {"ok": GREEN, "warning": AMBER}.get(status, RED)
+        self._fill_findings(tv, rep.findings)
+        panel.finish(job, text, color)
+        win._gp_title.configure(fg=color, text={"ok": "Now clean", "blocked": "Malware in your project files",
+                                                "warning": "Your files are clean now"}[status])
 
     # ------------------------------------------------------------ activity
 
@@ -938,6 +1037,7 @@ class App:
         iid = self.event_tv.insert("", 0, values=(ev.get("time", ""), EVENT_LABELS.get(typ, typ), ev.get("repo", ""),
                                                   detail), tags=(tag,))
         self.event_data[iid] = ev
+        self._count_blocked()
 
     def show_event(self, _=None):
         sel = self.event_tv.selection()
@@ -947,7 +1047,7 @@ class App:
     def _event_window(self, ev, alert=False):
         win = tk.Toplevel(self.root)
         win.title(f"{APP_NAME} - {EVENT_LABELS.get(ev.get('type'), 'Details')}")
-        win.geometry("980x480")
+        win.geometry(f"{ui.px(1020)}x{min(ui.px(640), self.root.winfo_screenheight() - 80)}")
         win.configure(bg=BG)
         frame = ttk.Frame(win, padding=16)
         frame.pack(fill="both", expand=True)
@@ -971,7 +1071,9 @@ class App:
                 "History was rewritten on the remote (force-push). If you did not do this, someone may be pushing "
                 "with your stolen login or token: change your GitHub password, turn on 2FA, revoke tokens and "
                 "unknown SSH keys, then restore the branch from your clean local copy.")).pack(anchor="w", pady=(0, 8))
-        ttk.Button(frame, text="Close", command=win.destroy).pack(side="bottom", anchor="e", pady=(10, 0))
+        foot = ttk.Frame(frame)
+        foot.pack(side="bottom", fill="x", pady=(ui.px(10), 0))
+        ttk.Button(foot, text="Close", command=win.destroy).pack(side="right")
         on_disk = ev.get("type") in ("scan", "local_malware", "push_blocked", "push_warning") and ev.get("repo")
         if ev.get("type") == "remote_malware":
             on_disk = False
@@ -988,25 +1090,24 @@ class App:
             ttk.Label(frame, foreground=GREEN, text="Nothing from this update reached your computer, so there is "
                                                     "nothing to clean here.").pack(side="bottom", anchor="w")
         live = None
-        if ev.get("type") in ("scan", "local_malware", "remote_malware", "push_blocked") and ev.get("repo"):
-            live_bar = ttk.Frame(frame)
-            live_bar.pack(side="bottom", fill="x", pady=(6, 0))
-            live = ttk.Label(live_bar, text=f"Showing results from {ev.get('time', '')}.", foreground=MUTED)
-            live.pack(side="left")
-            ttk.Button(live_bar, text="Scan again now", command=lambda: rescan()).pack(side="left", padx=8)
-        tv = self._findings_tree(frame, actions=(lambda: ev["repo"]) if on_disk or live else None,
+        if ev.get("type") in ("scan", "local_malware", "remote_malware", "push_blocked", "push_warning") and ev.get("repo"):
+            live = self._panel(frame, badge=False)
+            live.message(f"Showing results from {ev.get('time', '')}.")
+            again = ttk.Button(foot, text="Scan again now", command=lambda: rescan())
+            again.pack(side="left")
+        tv = self._findings_tree(frame, live, actions=(lambda: ev["repo"]) if live else None,
                                  after=lambda: rescan() if live else win.destroy())
 
         def rescan():
-            live.configure(text="Scanning the repository as it is now...")
+            if not win.winfo_exists():
+                return
+            again.configure(state="disabled")
 
-            def work():
-                try:
-                    rep = scanner.scan_repo(ev["repo"], config.load()["extra_iocs"])
-                    self.q.put(("live", win, tv, live, ev["repo"], rep, None))
-                except Exception as exc:
-                    self.q.put(("live", win, tv, live, ev["repo"], None, str(exc)))
-            threading.Thread(target=work, daemon=True).start()
+            def work(job):
+                rep = scanner.scan_repo(ev["repo"], config.load()["extra_iocs"], job)
+                return lambda: self._live_result(win, tv, live, job, ev["repo"], rep)
+            self._run(live, "Scanning the repository as it is now", scanner.REPO_STEPS, work,
+                      always=lambda: again.winfo_exists() and again.configure(state="normal"))
         if live and not alert and ev.get("type") in ("local_malware", "remote_malware", "push_blocked"):
             win.after(200, rescan)  # history entries: show the current state, not a stale snapshot
         self._fill_findings(tv, [Finding.from_dict(f) for f in ev.get("findings") or []])
@@ -1015,8 +1116,8 @@ class App:
             print(f"ALERT WINDOW SHOWN: {head} | {ev.get('repo')} | {len(ev.get('findings') or [])} findings",
                   file=sys.stderr, flush=True)
         if alert:
-            ttk.Button(frame, text="Open Git Protector", command=lambda: (win.destroy(), self.show_window())
-                       ).pack(side="bottom", anchor="e")
+            ttk.Button(foot, text="Open Git Protector", command=lambda: (win.destroy(), self.show_window())
+                       ).pack(side="right", padx=ui.px(6))
             win.deiconify()
             win.lift()
             win.attributes("-topmost", True)
@@ -1029,6 +1130,7 @@ class App:
             self.offset = 0
             self.event_tv.delete(*self.event_tv.get_children())
             self.event_data.clear()
+            self._count_blocked()
 
     def _notify(self, title, body):
         if sys.platform == "darwin":
@@ -1065,116 +1167,26 @@ class App:
                     self.repo_state.setdefault(msg[1], {})["result"] = msg[2]
                     self.refresh_repos()
                 elif kind == "watched":
-                    self.last_watch = msg[1]
+                    _, self.last_watch, job, states = msg
+                    blocked, failed = states.count("blocked"), states.count("error") + states.count("missing")
+                    text = f"Last check {self.last_watch}: " + (", ".join(
+                        [f"{blocked} blocked"] * bool(blocked) + [f"{failed} could not be checked"] * bool(failed))
+                        or "nothing malicious") + "."
+                    self.last_result = (text, RED if blocked else AMBER if failed else GREEN)
+                    self.repo_panel.finish(job, *self.last_result)
+                    self.check_btn.configure(state="normal")
                     self.refresh_status()
                     self.refresh_repos()
-                elif kind == "found":
-                    added = self._add_repos(msg[1])
-                    messagebox.showinfo(APP_NAME, f"Found {len(msg[1])} repositories, added {len(added)} to the watch list.")
-                    if added:
-                        self.check_now()
-                elif kind == "repo_scan":
-                    _, path, report, err = msg
-                    self.refresh_repos()
-                    if err:
-                        messagebox.showerror(APP_NAME, f"Scan failed:\n{err}")
-                    elif report.findings:
-                        local, remote = scanner.split_by_location(report)
-                        self._event_window({"type": "scan", "repo": path, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                            "findings": [f.to_dict() for f in report.findings],
-                                            "remote_branches": sorted(remote)})
-                    else:
-                        messagebox.showinfo(APP_NAME, f"No malware found in {path}\n"
-                                                          f"({report.scanned} files, checked-out code and remote branches).")
-                elif kind == "live":
-                    _, win, tv, label, repo, rep, err = msg
-                    if not win.winfo_exists():
-                        continue
-                    if err:
-                        label.configure(text=f"Scan failed: {err}")
-                        continue
-                    self._fill_findings(tv, rep.findings)
-                    local, remote = scanner.split_by_location(rep)
-                    bad_local = [f for f in local if f.severity in ("high", "critical")]
-                    if bad_local:
-                        text, status = f"Live result {time.strftime('%H:%M:%S')}: {len(bad_local)} problem(s) in your files.", "blocked"
-                    elif remote:
-                        text, status = (f"Live result {time.strftime('%H:%M:%S')}: your files are CLEAN. Still infected: "
-                                        f"{', '.join(remote)} (remote branch, fix on GitHub)."), "warning"
-                    elif any(f.location.startswith("commit:") for f in rep.findings):
-                        text, status = (f"Live result {time.strftime('%H:%M:%S')}: your files are CLEAN. The removed "
-                                        "files are still in your last commit: commit the change "
-                                        "(git add -A, git commit) to finish."), "warning"
-                    else:
-                        text, status = f"Live result {time.strftime('%H:%M:%S')}: nothing found. All clean.", "ok"
-                    label.configure(text=text, foreground={"ok": GREEN, "warning": AMBER}.get(status, RED))
-                    win._gp_title.configure(fg={"ok": GREEN, "warning": AMBER}.get(status, RED), text={
-                        "ok": "Now clean", "blocked": "Malware in your project files",
-                        "warning": "Your files are clean now"}[status])
-                    msg_ = {"blocked": "Malware in your files", "ok": "Clean",
-                            "warning": (f"Your files clean; {', '.join(remote)} infected" if remote
-                                        else "Files cleaned; commit the change")}[status]
-                    self.repo_state.setdefault(repo, {})["result"] = {"status": status, "message": msg_,
-                                                                       "time": time.strftime("%H:%M:%S")}
-                    self.refresh_repos()
-                elif kind == "fs_progress":
-                    _, n, d, k = msg
-                    mins = (time.time() - self.fs_started) / 60
-                    self.fs_label.configure(text=f"{n:,} files checked, {k} finding(s), {mins:.1f} min. Now: {d[-90:]}",
-                                            foreground=MUTED)
-                elif kind == "fs_done":
-                    _, res, err = msg
-                    self.fs_start_btn.configure(state="normal")
-                    self.fs_stop_btn.configure(state="disabled")
-                    if err:
-                        self.fs_label.configure(text=f"Scan failed: {err}", foreground=RED)
-                        continue
-                    self.fs_repos = res.repos
-                    self.fs_repos_btn.configure(state="normal" if res.repos else "disabled")
-                    self._fill_findings(self.fs_tv, res.findings)
-                    bad = [f for f in res.findings if f.severity in ("high", "critical")]
-                    state = "Stopped early. " if res.cancelled else ""
-                    self.fs_label.configure(
-                        text=f"{state}{res.files:,} files and {len(res.repos)} git repositories checked in "
-                             f"{(time.time() - self.fs_started) / 60:.1f} min. {len(bad)} high/critical finding(s).",
-                        foreground=RED if bad else GREEN)
-                    config.append_event({"type": "scan", "message": f"Full computer scan: {len(bad)} high/critical",
-                                         "findings": [f.to_dict() for f in res.findings[:60]]})
-                elif kind == "fs_acted":
-                    _, text, err = msg
-                    if err:
-                        messagebox.showerror(APP_NAME, f"Could not finish: {err}")
-                    else:
-                        messagebox.showinfo(APP_NAME, text)
-                        self.refresh_vault()
-                        if messagebox.askyesno(APP_NAME, "Scan the computer again to confirm?"):
-                            self.start_fullscan()
                 elif kind == "call":
                     msg[1]()
                 elif kind == "show":
                     self.show_window()
-                elif kind == "acted":
-                    _, res, after = msg
-                    if res is None:
-                        messagebox.showerror(APP_NAME, f"Could not finish: {after}")
-                    else:
-                        messagebox.showinfo(APP_NAME, res.summary())
-                        if callable(after):
-                            after()
-                    self.refresh_vault()
-                elif kind == "scan_progress":
-                    self.scan_label.configure(text=f"Scanning... {msg[1]} files")
-                elif kind == "scan_done":
-                    report = msg[1]
-                    self._fill_findings(self.scan_tv, report.findings)
-                    worst = report.worst.upper() or "nothing"
-                    note = " (stopped at file limit)" if report.truncated else ""
-                    self.scan_label.configure(
-                        text=f"{report.scanned} files scanned{note}. {len(report.findings)} finding(s); worst: {worst}.",
-                        foreground=SEV_COLORS.get(report.worst, GREEN))
         except queue.Empty:
             pass
-        self.root.after(300, self._pump)
+        except Exception:  # one bad message must not stop the window from updating
+            self.root.after(100, self._pump)
+            raise
+        self.root.after(100, self._pump)
 
 
 # localhost only: lets a second launch ask the running copy to show itself

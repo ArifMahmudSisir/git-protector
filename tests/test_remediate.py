@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from gitprotector import remediate
 from gitprotector.scanner import scan_worktree
@@ -56,6 +57,53 @@ class Remediation(unittest.TestCase):
             p = self.proj / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text, encoding="utf-8")
+
+    def test_empty_folders_removed_and_restorable(self):
+        (self.proj / "utils/__init__.py").unlink()
+        cache = self.proj / "utils/__pycache__"
+        cache.mkdir()
+        (cache / "session.cpython-312.pyc").write_bytes(b"x")
+        for rel in (".vscode/tasks.json", ".vscode/settings.json"):
+            (self.proj / rel).unlink()
+        res = remediate.act(self.proj, ["utils/session.py", ".vscode/ino"], "quarantine")
+        self.assertFalse(res.errors)
+        self.assertFalse((self.proj / "utils").exists())
+        self.assertFalse((self.proj / ".vscode").exists())
+        self.assertFalse(remediate.restore(res.vault_id).errors)
+        self.assertTrue((self.proj / "utils/session.py").is_file())
+        self.assertTrue((self.proj / ".vscode/ino").is_file())
+
+    def test_folders_with_other_files_kept(self):
+        (self.proj / "utils/helpers.py").write_text("X = 1\n", encoding="utf-8")
+        remediate.act(self.proj, ["utils/session.py"], "delete")
+        self.assertTrue((self.proj / "utils/helpers.py").is_file())
+        self.assertTrue((self.proj / "utils/__init__.py").is_file())
+        self.assertTrue((self.proj / ".vscode/tasks.json").is_file())
+
+    def test_infected_vscode_folder_goes_completely(self):
+        extra = self.proj / ".vscode/snippets/mine.code-snippets"
+        extra.parent.mkdir()
+        extra.write_text("{}", encoding="utf-8")
+        before = {p: p.read_bytes() for p in (self.proj / ".vscode").rglob("*") if p.is_file()}
+        res = remediate.act(self.proj, [".vscode/ino"], "quarantine")
+        self.assertFalse(res.errors)
+        self.assertFalse((self.proj / ".vscode").exists())
+        self.assertFalse(remediate.restore(res.vault_id).errors)
+        self.assertEqual(before, {p: p.read_bytes() for p in (self.proj / ".vscode").rglob("*") if p.is_file()})
+        self.assertFalse(remediate.act(self.proj, [".vscode/ino"], "delete").errors)
+        self.assertFalse((self.proj / ".vscode").exists())
+        self.assertTrue((self.proj / "app.py").is_file())
+
+    def test_vscode_own_folder_is_never_removed_whole(self):
+        (self.proj / ".vscode/argv.json").write_text("{}", encoding="utf-8")
+        with mock.patch.object(remediate.Path, "home", return_value=self.proj):
+            remediate.act(self.proj, [".vscode/ino"], "delete")
+        self.assertTrue((self.proj / ".vscode/argv.json").is_file())
+        (self.proj / ".vscode/extensions").mkdir()
+        (self.proj / ".vscode/ino").write_text(samples.INO, encoding="utf-8")
+        remediate.act(self.proj, [".vscode/ino"], "delete")
+        self.assertFalse((self.proj / ".vscode/ino").exists())
+        self.assertTrue((self.proj / ".vscode/argv.json").is_file())
 
     def tearDown(self):
         os.environ.pop("GITPROTECTOR_HOME", None)

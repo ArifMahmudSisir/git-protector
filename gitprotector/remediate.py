@@ -13,6 +13,7 @@ Rules of the game:
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import config
+from .progress import QUIET
 from .rules import NODE_ODD_FILE, NPM_LIFECYCLE, RISKY_CMD, norm_path
 
 TAG = "[Git Protector]"
@@ -372,7 +374,8 @@ def _safe_target(root: Path, rel: str) -> Path | None:
 
 THIRD_PARTY_DIRS = {"node_modules", "site-packages", "dist-packages", ".venv", "venv", "bower_components",
                     ".tox", "vendor", "program files", "program files (x86)", "windowsapps"}
-INSTALLED_APP_PARTS = ("/appdata/local/programs/", "/appdata/local/postman/", "/appdata/roaming/npm/",
+INSTALLED_APP_PARTS = ("/.vscode/extensions/", "/.cursor/extensions/", "/programdata/microsoft/", "/programdata/package cache/",
+                       "/appdata/local/programs/", "/appdata/local/postman/", "/appdata/roaming/npm/",
                        "/appdata/local/microsoft/", "/appdata/local/google/", "/usr/", "/opt/", "/snap/")
 
 
@@ -383,19 +386,103 @@ def third_party_reason(path: str) -> str:
     hit = next((p for p in parts[:-1] if p in THIRD_PARTY_DIRS), None)
     if hit:
         return f"it belongs to an installed package ({hit})"
+    if re.match(r"[a-z]:/windows/", low + "/"):
+        return "it belongs to Windows"
     if any(x in low + "/" for x in INSTALLED_APP_PARTS) or (sys.platform == "darwin" and "/applications/" in low):
         return "it belongs to an installed application"
     return ""
 
 
-def act(root, paths, action: str, reason: str = "") -> ActionResult:
+def vscode_folder(rel: str) -> str:
+    """The .vscode folder a file is in ("" if none)."""
+    m = re.match(r"((?:.*/)?\.vscode)/", norm_path(rel), re.I)
+    return m.group(1) if m else ""
+
+
+def remove_vscode(root: Path, removed: list[str], vault: Vault | None, res: ActionResult) -> None:
+    """Take out the rest of every .vscode folder that malware was just removed from. Adds to ``removed``."""
+    for rel in sorted({vscode_folder(r) for r in removed} - {""}):
+        folder = root / rel
+        if not folder.is_dir():
+            continue
+        # The .vscode in the user's own folder is VS Code itself: all its installed extensions.
+        if (os.path.realpath(folder.parent) == os.path.realpath(Path.home()) or (folder / "extensions").is_dir()
+                or os.path.realpath(folder) != os.path.join(os.path.realpath(folder.parent), folder.name)):
+            res.warnings.append(f"{rel}/: only the malware was removed. This folder belongs to VS Code itself or is a "
+                                "link, so the rest was kept.")
+            continue
+        for dirpath, _dirs, names in os.walk(folder, topdown=False):
+            for name in names:
+                target = Path(dirpath) / name
+                item = norm_path(os.path.relpath(target, root))
+                try:
+                    if vault is None:
+                        if not target.is_symlink():
+                            os.chmod(target, 0o600)
+                        target.unlink()
+                    elif target.is_symlink():
+                        res.warnings.append(f"{item}: is a link, so it was kept")
+                        continue
+                    else:
+                        vault.store(root, item, "quarantined", move=True)
+                except OSError as exc:
+                    res.errors.append(f"{item}: {exc}")
+                    continue
+                removed.append(item)
+                if item in res.skipped:
+                    res.skipped.remove(item)
+                res.done.append(f"{item}: {'moved to quarantine' if vault else 'permanently deleted'} "
+                                "(rest of the infected .vscode folder)")
+            if Path(dirpath) != folder:
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
+
+
+def remove_leftovers(root: Path, removed: list[str], res: ActionResult) -> None:
+    """Remove compiled copies of removed Python files, then folders the removal left empty.
+    os.rmdir refuses a folder that still holds anything, so user files can never be lost here."""
+    if os.path.realpath(root) == os.path.realpath(Path.home()):
+        return  # not a project: never tidy personal folders such as Downloads
+    for rel in removed:
+        target = root / rel
+        cache = target.parent / "__pycache__"
+        if target.suffix == ".py" and cache.is_dir() and not cache.is_symlink():
+            for pyc in cache.glob(glob.escape(target.stem) + ".*.pyc"):
+                try:
+                    pyc.unlink()
+                except OSError as exc:
+                    res.warnings.append(f"{pyc}: compiled copy of removed code could not be deleted: {exc}")
+            try:
+                cache.rmdir()
+            except OSError:
+                pass
+        folder = target.parent
+        while folder != root and root in folder.parents:
+            if not folder.exists():
+                folder = folder.parent
+                continue
+            try:
+                folder.rmdir()
+            except OSError:  # not empty (or in use): keep it and everything above it
+                break
+            res.done.append(f"{norm_path(os.path.relpath(folder, root))}/: removed the empty folder")
+            folder = folder.parent
+
+
+STEPS = [("clean", "Clean files", 3), ("imports", "Fix imports", 1)]
+
+
+def act(root, paths, action: str, reason: str = "", progress=QUIET) -> ActionResult:
     """action: "auto" (neutralize config, quarantine the rest), "quarantine" or "delete"."""
     root = Path(root)
     res = ActionResult()
     paths = list(dict.fromkeys(norm_path(p) for p in paths))
     vault = Vault(root, reason or action) if action != "delete" else None
     removed = []
-    for rel in paths:
+    for i, rel in enumerate(paths):
+        progress.step("clean", i, len(paths), rel)
         why = third_party_reason(os.path.join(str(root), rel))
         if why:
             res.skipped.append(rel)
@@ -434,7 +521,12 @@ def act(root, paths, action: str, reason: str = "") -> ActionResult:
             removed.append(rel)
         except OSError as exc:
             res.errors.append(f"{rel}: {exc}")
+    progress.step("clean", len(paths), len(paths))
+    if action != "auto":
+        remove_vscode(root, removed, vault, res)
+    progress.step("imports")
     fix_references(root, removed, vault, res)
+    remove_leftovers(root, removed, res)
     if vault and vault.manifest["items"]:
         res.vault_id = vault.id
     if res.skipped:

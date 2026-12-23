@@ -154,7 +154,7 @@ WRITE_TEMP = re.compile(r"NamedTemporaryFile|mkstemp|writeFileSync|os\.tmpdir\(\
 RUN_PROC = re.compile(r"\bsubprocess\.(?:run|Popen|call)|child_process|\bspawn\s*\(|\bexecSync\b", re.I)
 
 
-def _loaders(path: str, text: str) -> list[Finding]:
+def _blockchain(path: str, text: str) -> list[Finding]:
     out = []
     m = BLOCKCHAIN.search(text)
     if m:
@@ -164,6 +164,11 @@ def _loaders(path: str, text: str) -> list[Finding]:
         elif DECODE_TX.search(text):
             out.append(_hit("blockchain-payload", "high",
                             "Decodes data hidden in a blockchain transaction", path, text, m.start()))
+    return out
+
+
+def _loaders(path: str, text: str) -> list[Finding]:
+    out = _blockchain(path, text)
     if path.lower().endswith(DOC_EXT):  # documentation does not run
         return out
     for rx, title in EXEC_DECODED:
@@ -344,13 +349,15 @@ def path_rules(path: str) -> list[Finding]:
     return []
 
 
-def content_rules(path: str, text: str, extra_iocs=()) -> list[Finding]:
+def content_rules(path: str, text: str, extra_iocs=(), known_only=False) -> list[Finding]:
+    """``known_only``: just the rules in HIGH_CONFIDENCE_RULES, which is much faster."""
     out = []
     low = text.lower()
     for ioc in (*KNOWN_IOCS, *extra_iocs):
         if ioc and ioc.lower() in low:
             out.append(_hit("known-malware", "critical", f"Contains a known malware indicator ({ioc[:24]})",
                             path, text, low.index(ioc.lower())))
-    for rule in (_vscode, _loaders, _obfuscation, _npm, _devcontainer, _workflow):
+    loaders = (_blockchain,) if known_only else (_loaders, _obfuscation)
+    for rule in (_vscode, *loaders, _npm, _devcontainer, _workflow):
         out.extend(rule(path, text))
-    return out
+    return [f for f in out if f.rule in HIGH_CONFIDENCE_RULES] if known_only else out

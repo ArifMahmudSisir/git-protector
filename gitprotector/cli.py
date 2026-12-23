@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 
-from . import APP_NAME, __version__, config, hooks, remediate, scanner, watcher
+from . import APP_NAME, __version__, config, hooks, progress, remediate, scanner, watcher
 
 
 def _tag(f) -> str:
@@ -56,8 +56,7 @@ def _github(args) -> int:
             print(r["full_name"])
         print(f"\n{len(repos)} repositories as {user['login']}.")
         return 0
-    res = github.scan_all(client, repos, iocs, progress=lambda n, total, name, k: print(
-        f"  [{n + 1}/{total}] {name}  ({k} finding(s) so far)", file=sys.stderr))
+    res = github.scan_all(client, repos, iocs, progress=progress.Printer())
     bad = [h for h in res.hits if h.finding.severity in ("high", "critical")]
     if args.op == "scan" and args.json:
         print(json.dumps({"repos": res.repos, "findings": [h.to_dict() for h in res.hits], "errors": res.errors,
@@ -84,8 +83,8 @@ def _github(args) -> int:
     if not args.dry_run and not args.yes and input("Continue? [y/N] ").strip().lower() != "y":
         return 1
     by_name, failed = {r["full_name"]: r for r in repos}, bool(res.errors)
-    for (repo, branch), (sha, paths) in jobs.items():
-        out = github.clean_branch(client, by_name[repo], branch, sha, user, paths, args.history, iocs, args.dry_run)
+    for (repo, branch), out in github.clean_all(client, by_name, jobs, user, args.history, iocs, dry_run=args.dry_run,
+                                                progress=progress.Printer()):
         print(f"\n{repo} ({branch}){' [dry run, nothing pushed]' if args.dry_run else ''}\n{out.summary()}")
         failed = failed or bool(out.errors)
     print(f"\n{github.AFTER_NOTE}")
@@ -125,8 +124,8 @@ def main(argv=None) -> int:
     mode.add_argument("--quarantine", action="store_true", help="quarantine whole files instead of neutralizing")
     mode.add_argument("--delete", action="store_true", help="delete permanently (no restore)")
     c.add_argument("--yes", action="store_true", help="do not ask for confirmation")
-    fs = sub.add_parser("fullscan", help="scan the whole computer (all drives, git repos, startup items)")
-    fs.add_argument("--deep", action="store_true", help="also read node_modules / virtualenvs")
+    fs = sub.add_parser("fullscan", help="scan the whole computer (files on all drives, startup items)")
+    fs.add_argument("--deep", action="store_true", help="every file in every folder, not only projects and code")
     fs.add_argument("--root", action="append", help="scan only this folder (repeatable)")
     fs.add_argument("--json", action="store_true")
     qa = sub.add_parser("quarantine", help="list, restore or permanently delete quarantined files")
@@ -192,8 +191,7 @@ def main(argv=None) -> int:
         import time as _t
         t0 = _t.time()
         res = fullscan.run(roots=args.root, deep=args.deep, extra_iocs=config.load()["extra_iocs"],
-                           progress=None if args.json else lambda n, d, k: print(f"  {n:,} files, {k} finding(s)  {d[-70:]}",
-                                                                                  file=sys.stderr))
+                           progress=progress.QUIET if args.json else progress.Printer(progress.labels(fullscan.STEPS)))
         if args.json:
             print(json.dumps({"files": res.files, "repos": res.repos, "findings": [f.to_dict() for f in res.findings]},
                              indent=2))
@@ -201,7 +199,7 @@ def main(argv=None) -> int:
             for f in res.findings:
                 tag = _tag(f)
                 print(f"[{f.severity.upper():8}] {tag}{f.path}{':' + str(f.line) if f.line else ''}  {f.title}")
-            print(f"\n{res.files:,} files and {len(res.repos)} git repositories in {(_t.time() - t0) / 60:.1f} min; "
+            print(f"\n{res.files:,} files in {(_t.time() - t0) / 60:.1f} min; "
                   f"{len(res.findings)} finding(s).")
         return 2 if any(f.severity in ("high", "critical") for f in res.findings) else 0
     elif args.cmd == "quarantine":

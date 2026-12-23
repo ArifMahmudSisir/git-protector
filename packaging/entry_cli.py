@@ -1,5 +1,8 @@
 import sys
 
-from gitprotector.cli import main
+from gitprotector import workers
 
-sys.exit(main())
+if __name__ == "__main__":
+    workers.allow_packaged()
+    from gitprotector.cli import main
+    sys.exit(main())

@@ -4,14 +4,16 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from gitprotector import github
+from gitprotector import github, progress, workers
 
 from . import samples
 
@@ -141,6 +143,15 @@ class GitHubClean(unittest.TestCase):
         self.assertIn("side.py", self.files())
         self.assertEqual([], self.scan())
 
+    def test_infected_vscode_folder_goes_completely(self):
+        for history in (False, True):
+            self.commit(f"x{history}", {".vscode/ino": samples.INO, ".vscode/launch.json": "{}\n", "a.py": "x = 1\n",
+                                        "clean/.vscode/launch.json": "{}\n"})
+            self.assertEqual([], self.clean(history=history).errors)
+            self.assertEqual({"a.py", "clean/.vscode/launch.json"}, self.files())
+            shutil.rmtree(self.work, onerror=lambda f, p, _: (os.chmod(p, 0o700), f(p)))
+            self.repo = self.new_repo("second")
+
     def test_init_variant_keeps_package_json(self):
         self.commit("x", {"web/package.json": samples.PKG_SIDE_FILE, "web/init": samples.INIT_JS})
         self.assertEqual([], self.clean().errors)
@@ -195,6 +206,124 @@ class GitHubClean(unittest.TestCase):
         self.assertEqual(2, res.repos)
         self.assertTrue(res.hits)
         self.assertEqual([], list((self.tmp / "home" / "github-work").iterdir()), "temporary clones are removed")
+
+
+    # ------------------------------------------------ several repositories at once
+
+    def copies(self, n):
+        """n repositories with the same (infected) content."""
+        out = []
+        for i in range(n):
+            repo = self.new_repo(f"copy{i}")
+            self.git("push", "-q", repo["clone_url"], "HEAD:refs/heads/main")
+            out.append(repo)
+        return out
+
+    def test_repositories_are_scanned_together_and_reported_in_order(self):
+        self.infect()
+        repos = self.copies(5)
+        gone = {"full_name": "dev/gone", "clone_url": self.client.web + "gone.git"}
+        meet, real = threading.Barrier(5, timeout=20), github.RepoClone.__enter__
+
+        def enter(clone):
+            if clone.name != "dev/gone":
+                meet.wait()  # passes only if five are open at the same time
+                time.sleep(.05 * (5 - int(clone.name[-1])))  # the first one finishes last
+            return real(clone)
+        job = progress.Tracker("x", github.SCAN_STEPS)
+        with mock.patch.object(github.RepoClone, "__enter__", enter):
+            res = github.scan_all(self.client, [repos[0], gone, *repos[1:]], progress=job)
+        self.assertEqual((5, 1, False), (res.repos, len(res.errors), res.cancelled))
+        self.assertEqual([r["full_name"] for r in repos], list(dict.fromkeys(h.repo for h in res.hits)))
+        self.assertEqual((6, 6, len(res.hits)), (job.parts_done, job.part_total, job.findings))
+        one = github.scan_all(self.client, repos[:1])
+        self.assertEqual([h.finding for h in one.hits], [h.finding for h in res.hits if h.repo == repos[0]["full_name"]])
+
+    def test_dropped_download_is_tried_again(self):
+        for message, tries, ok in (("error: RPC failed; curl 18\nfatal: early EOF", 2, True),
+                                   ("error: RPC failed; curl 56\nfatal: early EOF", 3, False),
+                                   ("remote: Repository not found.\nfatal: repository 'x' not found", 1, False)):
+            calls = []
+
+            def fake(args, *_):
+                calls.append(args)
+                if not ok or len(calls) < 2:
+                    raise github.gitutil.GitError(f"git clone failed: {message}")
+            repo = {"full_name": "me/x", "clone_url": "https://github.com/me/x.git"}
+            with mock.patch.object(github, "_run_stoppable", fake), mock.patch.object(github, "RETRY_WAITS", (0, 0)):
+                clone = github.RepoClone(github.Client("a" * 40), repo)
+                if ok:
+                    with clone:
+                        pass
+                else:
+                    with self.assertRaisesRegex(github.GitHubError, "Not scanned"):
+                        clone.__enter__()
+            self.assertEqual(len(calls), tries)
+
+    def test_stop_ends_a_running_download(self):
+        slow = [sys.executable, "-c", "import time; time.sleep(60)"]
+        real, cancel, started = subprocess.Popen, threading.Event(), []
+
+        def popen(args, **kw):
+            if "clone" in args:
+                started.append(1)
+                threading.Timer(.5, cancel.set).start()
+                args = slow
+            return real(args, **kw)
+        begin = time.time()
+        with mock.patch.object(github.subprocess, "Popen", popen):
+            res = github.scan_all(self.client, [self.repo] * 20, cancel=cancel)
+        self.assertTrue(res.cancelled)
+        self.assertEqual((0, []), (res.repos, res.errors))
+        self.assertLess(time.time() - begin, 15)
+        self.assertLessEqual(len(started), github.SCANS_AT_ONCE)
+        self.assertEqual([], list((self.tmp / "home" / "github-work").iterdir()))
+
+    def test_workers_find_the_same(self):
+        self.infect()
+        self.commit("many", {f"src/f{i}.js": f"export const a{i} = {i};\n" for i in range(450)})
+        alone = self.scan()
+        with mock.patch.object(workers, "MIN_FILES", 400), \
+                mock.patch.object(workers.Pool, "submit", autospec=True, side_effect=workers.Pool.submit) as submit:
+            shared = self.scan()
+        self.assertGreater(submit.call_count, 1)
+        self.assertEqual(alone, shared)
+
+    def test_clean_all(self):
+        self.infect()
+        a, b, c = self.copies(3)
+        self.git("push", "-q", a["clone_url"], "HEAD:refs/heads/dev")
+        hits = github.scan_all(self.client, [a, b, c]).hits
+        jobs = github.plan(hits, history=True)
+        by_name = {r["full_name"]: r for r in (a, {**b, "archived": True}, c)}
+        real, active, most = github.clean_branch, [], []
+
+        def watched(client, repo, *args):
+            self.assertNotIn(repo["full_name"], active, "branches of one repository must wait for each other")
+            active.append(repo["full_name"])
+            most.append(len(active))
+            time.sleep(.2)
+            try:
+                return real(client, repo, *args)
+            finally:
+                active.remove(repo["full_name"])
+        with mock.patch.object(github, "clean_branch", watched):
+            out = github.clean_all(self.client, by_name, jobs, USER, history=True)
+        self.assertEqual(list(jobs), [key for key, _ in out])
+        self.assertEqual(3, max(most))
+        for (repo, _), res in out:
+            self.assertEqual(repo == b["full_name"], bool(res.errors), res.errors)
+        self.assertEqual({b["full_name"]}, {h.repo for h in github.scan_all(self.client, [a, b, c]).hits})
+        self.assertEqual(3, len(list((self.tmp / "home" / "github-backups").glob("*.bundle"))))
+
+    def test_clean_all_stopped(self):
+        old = self.infect()
+        cancel = threading.Event()
+        cancel.set()
+        jobs = github.plan(self.scan())
+        (_, res), = github.clean_all(self.client, {self.repo["full_name"]: self.repo}, jobs, USER, cancel=cancel)
+        self.assertIn("not changed", res.warnings[0])
+        self.assertEqual(([], old), (res.done, self.tip()))
 
 
 class GitHubLogin(unittest.TestCase):

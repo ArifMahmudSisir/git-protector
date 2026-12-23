@@ -17,15 +17,20 @@ import json
 import os
 import re
 import shutil
+import signal
 import ssl
+import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__, config, gitutil, remediate
+from . import __version__, config, gitutil, remediate, workers
+from .progress import QUIET
 from .remediate import ActionResult
 from .rules import HIGH_CONFIDENCE_RULES, NODE_ODD_FILE, RANK, Finding
 from .scanner import MAX_BLOB, scan_content
@@ -33,6 +38,9 @@ from .scanner import MAX_BLOB, scan_content
 API = "https://api.github.com"
 WEB = "https://github.com/"
 CHUNK = 200  # files read from git at a time
+SCANS_AT_ONCE = 8  # repositories downloaded and scanned at the same time
+CLEANS_AT_ONCE = 4
+_events = threading.Lock()
 HISTORY_LIMIT = 3000  # commits looked at per branch when scanning
 PACKAGE_DIRS = remediate.THIRD_PARTY_DIRS
 BLOB_MODES = ("100644", "100755", "120000")
@@ -165,10 +173,57 @@ def _remove_tree(path) -> None:
     shutil.rmtree(path, onerror=unlock)
 
 
+DROPPED = re.compile(r"RPC failed|early EOF|unexpected disconnect|hung up unexpectedly|Could not resolve host"
+                     r"|Failed to connect|Connection (?:was )?(?:reset|timed out)|Operation timed out"
+                     r"|returned error: (?:429|5\d\d)", re.I)
+RETRY_WAITS = (2, 6)  # seconds before the second and third try
+
+
+def _run_stoppable(args, cwd, env, cancel) -> None:
+    """Run git; if ``cancel`` is set meanwhile, end it and its helper processes."""
+    if cancel is None:
+        gitutil.run(args, cwd=cwd, env=env)
+        return
+    own_group = {"creationflags": gitutil._NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+    proc = subprocess.Popen(["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, **own_group)
+    while True:
+        try:
+            _, err = proc.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if cancel.is_set():
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
+                                   creationflags=gitutil._NO_WINDOW)
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                proc.communicate()
+                raise Cancelled from None
+    if proc.returncode:
+        raise gitutil.GitError(f"git clone failed: {err.decode('utf-8', 'replace').strip()[:500]}")
+
+
+def check_files(items, extra_iocs=()) -> list:
+    """Findings for each (path, content). Also runs in worker processes."""
+    out = []
+    for path, data in items:
+        found = scan_content(path, data, extra_iocs, in_git=True)
+        if _in_package(path):  # heuristics raise false alarms on library code
+            found = [f for f in found if f.rule in HIGH_CONFIDENCE_RULES]
+        out.append(found)
+    return out
+
+
 class RepoClone:
     """A temporary bare clone (no working files). Use as a context manager."""
 
-    def __init__(self, client: Client, repo: dict, extra_iocs=(), branch: str | None = None):
+    def __init__(self, client: Client, repo: dict, extra_iocs=(), branch: str | None = None,
+                 pool: workers.Pool | None = None, cancel=None):
+        self.pool, self.cancel = pool, cancel
         self.client, self.repo, self.iocs = client, repo, tuple(extra_iocs)
         self.name, self.url, self.only = repo["full_name"], repo["clone_url"], branch
         if not self.url.startswith(client.web):
@@ -186,8 +241,7 @@ class RepoClone:
         try:
             opts, env = self.client.git_auth()
             only = ["--single-branch", "--branch", self.only] if self.only else []
-            gitutil.run([*self.base, *opts, "clone", "-q", "--bare", *only, "--", self.url, str(self.dir)],
-                        cwd=self.tmp, env=env)
+            self._download([*opts, "clone", "-q", "--bare", *only, "--", self.url, str(self.dir)], env)
         except gitutil.GitError as exc:
             self.__exit__()
             raise GitHubError(self._why(exc)) from None
@@ -199,9 +253,32 @@ class RepoClone:
     def __exit__(self, *_):
         _remove_tree(self.tmp)
 
+    def _download(self, args, env) -> None:
+        """Clone, trying again when the connection dropped. HTTP/1.1 is steadier on poor connections."""
+        for delay in (*RETRY_WAITS, None):
+            try:
+                _run_stoppable([*self.base, *args], self.tmp, env, self.cancel)
+                return
+            except gitutil.GitError as exc:
+                if delay is None or not DROPPED.search(str(exc)):
+                    raise
+            if self.cancel is None:
+                time.sleep(delay)
+            elif self.cancel.wait(delay):
+                raise Cancelled
+            _remove_tree(self.dir)
+            if args[0] != "-c" or args[1] != "http.version=HTTP/1.1":
+                args = ["-c", "http.version=HTTP/1.1", *args]
+
     @staticmethod
     def _why(exc) -> str:
         text = str(exc).partition("failed: ")[2] or str(exc)
+        if DROPPED.search(text):
+            return (f"the connection to GitHub dropped during the download ({len(RETRY_WAITS) + 1} tries). "
+                    "Not scanned; scan again later.")
+        if re.search(r"repository .*not found", text, re.I | re.S):
+            return ("GitHub does not let this login download it. It may have been deleted or renamed, or the token "
+                    "has no access to its contents. Not scanned.")
         return " ".join(text.split())[:400]
 
     def git(self, *args, **kw):
@@ -240,18 +317,43 @@ class RepoClone:
                     seen.setdefault((path, parts[3]), commit)
         return [(path, blob, commit) for (path, blob), commit in seen.items()]
 
-    def judge(self, pairs, check=lambda: None) -> None:
-        """Scan (path, blob) pairs into the cache."""
+    def judge(self, pairs, check=lambda: None, report=lambda share: None) -> None:
+        """Scan (path, blob) pairs into the cache. ``report`` gets the share done, 0 to 1."""
         todo = [p for p in dict.fromkeys(pairs) if p not in self.cache]
-        for start in range(0, len(todo), CHUNK):
-            check()
-            part = todo[start:start + CHUNK]
-            blobs = gitutil.read_blobs([b for _, b in part], cwd=self.dir, max_size=MAX_BLOB)
-            for path, blob in part:
-                found = scan_content(path, blobs.get(blob), self.iocs, in_git=True)
-                if _in_package(path):  # heuristics raise false alarms on library code
-                    found = [f for f in found if f.rule in HIGH_CONFIDENCE_RULES]
-                self.cache[(path, blob)] = found
+        # Worker processes pay off for large jobs, and for small ones too once they run anyway.
+        shared = self.pool if self.pool and len(todo) >= (
+            CHUNK if self.pool.executor else workers.MIN_FILES // 4) else None
+        running, finished = {}, 0
+
+        def keep(part, results):
+            nonlocal finished
+            self.cache.update(zip(part, results))
+            finished += len(part)
+            report(finished / len(todo))
+        try:
+            for start in range(0, len(todo), CHUNK):
+                check()
+                part = todo[start:start + CHUNK]
+                blobs = gitutil.read_blobs([b for _, b in part], cwd=self.dir, max_size=MAX_BLOB)
+                items = [(path, blobs.get(blob)) for path, blob in part]
+                if not shared:
+                    keep(part, check_files(items, self.iocs))
+                    continue
+                running[shared.submit(check_files, items, self.iocs)] = part
+                while len(running) >= 4:  # few at a time: they hold the files' contents
+                    self._collect(running, keep, check)
+            while running:
+                self._collect(running, keep, check)
+        finally:
+            for future in running:
+                future.cancel()
+
+    @staticmethod
+    def _collect(running, keep, check):
+        check()
+        done, _ = wait(running, timeout=0.2, return_when=FIRST_COMPLETED)
+        for future in done:
+            keep(running.pop(future), future.result())
 
     def blob(self, sha: str) -> bytes:
         return gitutil.read_blobs([sha], cwd=self.dir, max_size=MAX_BLOB).get(sha) or b""
@@ -296,7 +398,13 @@ class RepoClone:
     def clean_tree(self, rev: str, files: dict, targets: set, res: ActionResult) -> str:
         """Write a copy of the commit's tree without the malware; return its id."""
         changes, removed = {}, []
-        for path in sorted(targets):
+        # An infected .vscode folder goes completely, not only the infected files in it.
+        folders = {remediate.vscode_folder(p) for p in targets} - {""}
+        for path in sorted(p for p in files if remediate.vscode_folder(p) in folders):
+            changes[path] = None
+            removed.append(path)
+            _note(res.done, f"{path}: deleted" + ("" if path in targets else " (rest of the infected .vscode folder)"))
+        for path in sorted(targets - set(changes)):
             mode, blob = files[path]
             new, how = None, ""
             if remediate.NEUTRALIZABLE.search(path) and mode != "120000":
@@ -424,7 +532,8 @@ class RepoClone:
         folder = config.data_dir() / "github-backups"
         folder.mkdir(parents=True, exist_ok=True)
         name = re.sub(r"[^\w.-]+", "_", f"{self.name}-{branch}")
-        path = folder / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.bundle"
+        # The last part keeps two repositories with similar names apart: several are cleaned at once.
+        path = folder / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}-{self.tmp.name[2:]}.bundle"
         self.git("bundle", "create", "-q", str(path), f"refs/heads/{branch}")
         self.git("bundle", "verify", "-q", str(path))
         return path
@@ -455,22 +564,41 @@ def _checker(cancel):
     return check
 
 
-def scan_repo(client: Client, repo: dict, extra_iocs=(), cancel=None) -> tuple[list, list]:
+SCAN_STEPS = [("download", "Download", 5), ("newest", "Newest files", 2), ("history", "Old commits", 3)]
+CLEAN_STEPS = [("download", "Download", 4), ("remove", "Remove malware", 3), ("verify", "Check the result", 2),
+               ("push", "Send to GitHub", 1)]
+
+
+def scan_repo(client: Client, repo: dict, extra_iocs=(), cancel=None, progress=QUIET, pool=None) -> tuple[list, list]:
     """(hits, notes) for every branch of one GitHub repository."""
+    progress.step("download")
     hits, notes, check = [], [], _checker(cancel)
-    with RepoClone(client, repo, extra_iocs) as clone:
-        for branch, sha in clone.branches().items():
+    check()
+    with RepoClone(client, repo, extra_iocs, pool=pool, cancel=cancel) as clone:
+        branches, seen_on = clone.branches(), {}
+
+        def reporter(key, i, branch):
+            def report(share):
+                progress.step(key, i + share, len(branches), f"branch {branch}")
+            report(0)
+            return report
+        for i, (branch, sha) in enumerate(branches.items()):
             check()
+            report = reporter("newest", i, branch)
             files = clone.tree(sha)
             now = [(p, b) for p, (_m, b) in files.items()]
-            clone.judge(now, check)
-            seen = set()
+            clone.judge(now, check, report)
+            seen = seen_on[branch] = set()
             for pair in now:
                 for f in clone.cache[pair]:
                     seen.add((f.rule, f.path))
                     hits.append(Hit(clone.name, branch, sha, Finding(**{**f.to_dict(), "commit": sha[:12]})))
+        progress.step("newest", len(branches), len(branches))
+        for i, (branch, sha) in enumerate(branches.items()):
+            check()
+            report, seen = reporter("history", i, branch), seen_on[branch]
             past = clone.history(sha, HISTORY_LIMIT)
-            clone.judge([(p, b) for p, b, _ in past], check)
+            clone.judge([(p, b) for p, b, _ in past], check, report)
             for path, blob, commit in past:
                 for f in clone.cache[(path, blob)]:
                     # Old heuristic findings are noise; old copies of known malware still matter.
@@ -484,24 +612,54 @@ def scan_repo(client: Client, repo: dict, extra_iocs=(), cancel=None) -> tuple[l
     return hits, notes
 
 
-def scan_all(client: Client, repos: list, extra_iocs=(), cancel=None, progress=None) -> ScanResult:
-    """``progress(done, total, name, hits so far)``. One repository failing never stops the others."""
-    result = ScanResult()
-    for i, repo in enumerate(repos):
-        if progress:
-            progress(i, len(repos), repo["full_name"], len(result.hits))
+def scan_all(client: Client, repos: list, extra_iocs=(), cancel=None, progress=QUIET) -> ScanResult:
+    """Several repositories at the same time; results in the given order. One failing never stops the others."""
+    result, lock, found = ScanResult(), threading.Lock(), 0
+    cancel = cancel or threading.Event()
+
+    def one(repo):
+        nonlocal found
+        if cancel.is_set():
+            return None
         try:
-            _checker(cancel)()
-            hits, notes = scan_repo(client, repo, extra_iocs, cancel)
+            with progress.part(repo["full_name"], len(repos)) as part:
+                try:
+                    hits, notes = scan_repo(client, repo, extra_iocs, cancel, part, pool)
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    return [], [], f"{repo['full_name']}: {exc}"
+                with lock:
+                    found += len(hits)
+                    progress.found(found)
+                return hits, notes, ""
+        except Cancelled:
+            return None
+
+    with workers.Pool() as pool:
+        for outcome in _at_once(one, repos, SCANS_AT_ONCE, cancel):
+            if outcome is None:
+                result.cancelled = True
+                continue
+            hits, notes, error = outcome
             result.hits += hits
             result.notes += notes
-            result.repos += 1
-        except Cancelled:
-            result.cancelled = True
-            break
-        except Exception as exc:
-            result.errors.append(f"{repo['full_name']}: {exc}")
+            if error:
+                result.errors.append(error)
+            else:
+                result.repos += 1
     return result
+
+
+def _at_once(fn, jobs, limit, cancel) -> list:
+    """[fn(job)] in order, ``limit`` at a time. Ctrl+C sets ``cancel``, so the rest ends quickly."""
+    with ThreadPoolExecutor(limit) as threads:
+        try:
+            return list(threads.map(fn, jobs))
+        except BaseException:
+            cancel.set()
+            threads.shutdown(wait=False, cancel_futures=True)
+            raise
 
 
 def plan(hits, chosen=None, history=False) -> dict:
@@ -517,7 +675,7 @@ def plan(hits, chosen=None, history=False) -> dict:
 
 
 def clean_branch(client: Client, repo: dict, branch: str, sha: str, user: dict, paths=None, history=False,
-                 extra_iocs=(), dry_run=False) -> ActionResult:
+                 extra_iocs=(), dry_run=False, progress=QUIET, pool=None) -> ActionResult:
     """Remove malware from one branch on GitHub. ``sha`` is the commit that was scanned."""
     res = ActionResult()
     name = repo["full_name"]
@@ -526,7 +684,9 @@ def clean_branch(client: Client, repo: dict, branch: str, sha: str, user: dict, 
             raise GitHubError("the repository is archived (read-only). Unarchive it on GitHub first.")
         if not (repo.get("permissions") or {}).get("push"):
             raise GitHubError("this login has no write access to the repository.")
-        with RepoClone(client, repo, extra_iocs, branch) as clone:
+        progress.step("download")
+        with RepoClone(client, repo, extra_iocs, branch, pool) as clone:
+            progress.step("remove")
             if clone.branches().get(branch) != sha:
                 raise GitHubError("the branch changed since the scan. Scan again.")
             new = clone.rewrite_history(sha, paths, res) if history else clone.fix_commit(sha, paths, user, res)
@@ -534,12 +694,14 @@ def clean_branch(client: Client, repo: dict, branch: str, sha: str, user: dict, 
                 res.done.clear()
                 res.warnings.append("Nothing was changed.")
                 return res
+            progress.step("verify")
             left = clone.remaining(new, paths, history)
             left = {p for p in left if not p.lower().endswith("package.json")}  # already reported: edit by hand
             if left:
                 raise GitHubError(f"could not remove everything ({', '.join(sorted(left)[:5])}); nothing was pushed.")
             if dry_run:
                 return res
+            progress.step("push")
             if history:
                 saved = clone.backup(branch)
             clone.push(branch, sha, new, force=history)
@@ -554,10 +716,40 @@ def clean_branch(client: Client, repo: dict, branch: str, sha: str, user: dict, 
         res.done.clear()
         res.errors.append(str(exc))
         return res
-    config.append_event({"type": "remediated", "repo": f"{WEB}{name} ({branch})", "sha": new[:12],
-                         "message": f"GitHub {'history rewrite' if history else 'commit'}: {len(res.done)} change(s)",
-                         "actions": res.done, "warnings": res.warnings})
+    with _events:
+        config.append_event({"type": "remediated", "repo": f"{WEB}{name} ({branch})", "sha": new[:12],
+                             "message": f"GitHub {'history rewrite' if history else 'commit'}: {len(res.done)} change(s)",
+                             "actions": res.done, "warnings": res.warnings})
     return res
+
+
+def clean_all(client: Client, repos_by_name: dict, jobs: dict, user: dict, history=False, extra_iocs=(), cancel=None,
+              progress=QUIET, dry_run=False) -> list:
+    """Clean every branch in ``jobs`` (from ``plan``): [((repo, branch), ActionResult)] in the same order.
+
+    Several repositories at the same time, but the branches of one repository one after another. After
+    ``cancel`` no new branch is started; one that is being cleaned is finished."""
+    cancel = cancel or threading.Event()
+    by_repo: dict = {}
+    for key in jobs:
+        by_repo.setdefault(key[0], []).append(key)
+    results = {}
+
+    def one(keys):
+        for repo, branch in keys:
+            if cancel.is_set():
+                res = ActionResult()
+                res.warnings.append("Stopped before this branch was started. It was not changed.")
+            else:
+                sha, paths = jobs[(repo, branch)]
+                with progress.part(f"{repo} ({branch})", len(jobs)) as part:
+                    res = clean_branch(client, repos_by_name[repo], branch, sha, user, paths, history, extra_iocs,
+                                       dry_run, part, pool)
+            results[(repo, branch)] = res
+
+    with workers.Pool() as pool:
+        _at_once(one, list(by_repo.values()), CLEANS_AT_ONCE, cancel)
+    return [(key, results[key]) for key in jobs]
 
 
 AFTER_NOTE = ("GitHub can keep old commits reachable by their id, in pull requests and in forks. Tags are not "
