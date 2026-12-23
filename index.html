@@ -28,7 +28,7 @@
       <a class="button" id="main-download" href="#download">Download</a>
       <a class="plain" href="#use">See how to use it</a>
     </p>
-    <p class="small">Version <span data-version>1.2.0</span>. Needs git 2.28 or newer.</p>
+    <p class="small">Version <span data-version>1.4.0</span>. Needs git 2.28 or newer.</p>
   </div>
   <figure class="terminal">
     <figcaption>What you see when a pull is blocked</figcaption>
@@ -53,7 +53,7 @@ The remote contains possible malware:
       <div><dt>Scans projects and drives</dt><dd>Check a downloaded project before you open it, or scan the whole computer.</dd></div>
       <div><dt>Runs in the tray</dt><dd>Starts when you log in, checks watched repositories and alerts you when it finds something.</dd></div>
     </dl>
-    <figure class="shot"><img src="assets/app-github.png" width="1100" height="760" loading="lazy" alt="The GitHub tab listing four findings in a sample repository, with a Remove from GitHub button"><figcaption>The GitHub tab after scanning a sample repository.</figcaption></figure>
+    <figure class="shot"><img src="assets/app-github.png" width="1180" height="780" loading="lazy" alt="The GitHub tab listing four findings in a sample repository, with a Remove from GitHub button"><figcaption>The GitHub tab after scanning a sample repository.</figcaption></figure>
   </div>
 </section>
 
@@ -71,13 +71,13 @@ The remote contains possible malware:
       <p>Ubuntu 20.04+, Debian 11+ and similar, 64-bit Intel/AMD</p>
       <a class="button" href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/gitprotector_amd64.deb" download>Download .deb</a>
       <p class="small"><span data-size="gitprotector_amd64.deb">45 MB</span></p>
-      <p>Other distributions: <a href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/GitProtector-linux-x86_64.tar.gz" download>download .tar.gz</a> <span class="small" data-size="GitProtector-linux-x86_64.tar.gz">53 MB</span></p>
+      <p>Other distributions: <a href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/GitProtector-linux-x86_64.tar.gz" download>download .tar.gz</a> <span class="small" data-size="GitProtector-linux-x86_64.tar.gz">54 MB</span></p>
     </li>
     <li data-os="mac">
       <h3>macOS <span class="tag">Preview</span></h3>
       <p>You build the app on your Mac with one command. It has not been tested on a Mac yet.</p>
       <a class="button" href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/GitProtector-source.zip" download>Download source</a>
-      <p class="small"><span data-size="GitProtector-source.zip">146 KB</span></p>
+      <p class="small"><span data-size="GitProtector-source.zip">167 KB</span></p>
     </li>
   </ul>
   <p class="small">To check a download, compare it with <a href="https://github.com/ArifMahmudSisir/git-protector/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>. Read the <a href="#signing">code signing policy</a>.</p>
@@ -125,12 +125,12 @@ cd GitProtector &amp;&amp; ./install.sh</pre></li>
 
 <section class="wrap" id="use">
   <h2>How to use it</h2>
-  <figure class="shot"><img src="assets/app-protection.png" width="1100" height="760" loading="lazy" alt="The Protection tab showing the green Protected label and the settings"><figcaption>The Protection tab.</figcaption></figure>
+  <figure class="shot"><img src="assets/app-protection.png" width="1180" height="780" loading="lazy" alt="The Protection tab showing the green Protected label and the settings"><figcaption>The Protection tab.</figcaption></figure>
   <div class="tasks">
     <article><h3>Turn protection on</h3><p>On <b>Protection</b>, click <b>Turn protection on</b>. The label turns green. Use git as usual; every push, pull and clone is now scanned.</p></article>
     <article><h3>Watch your repositories</h3><p>On <b>Repositories</b>, click <b>Find repositories in folder</b> and choose your projects folder. You get an alert if someone pushes malware to one of them.</p></article>
     <article><h3>Check a project before opening it</h3><p>On <b>Scan folder</b>, choose the folder and click <b>Scan</b>. <b>Clean automatically</b> removes the malware and keeps the project working.</p></article>
-    <article><h3>Scan the whole computer</h3><p>On <b>Full scan</b>, click <b>Scan this computer</b>. It checks your drives, git repositories, VS Code settings and startup programs.</p></article>
+    <article><h3>Scan the whole computer</h3><p>On <b>Full scan</b>, click <b>Scan this computer</b>. It checks every folder on your drives, VS Code settings and startup programs. The first scan of a full drive can take a while.</p></article>
     <article><h3>Clean GitHub</h3><p>On <b>GitHub</b>, connect, click <b>Scan all repositories</b>, review the results, then click <b>Remove from GitHub</b>. Removing malware from old commits rewrites history, so tell your team first.</p></article>
     <article><h3>Undo a clean-up</h3><p>Files you clean or quarantine on your computer can be put back from <b>Quarantine</b>. Files you delete permanently can't.</p></article>
   </div>
@@ -176,7 +176,7 @@ cd GitProtector &amp;&amp; ./install.sh</pre></li>
       <p>Arif designed and built Git Protector to keep malware out of the code developers share.</p>
       <p><a href="https://github.com/ArifMahmudSisir">github.com/ArifMahmudSisir</a> · <a href="https://github.com/ArifMahmudSisir/git-protector">Source code</a></p>
     </div>
-    <p class="small">Git Protector <span data-version>1.2.0</span><br>© 2026 Arif Mahmud Sisir. Open source, MIT license.</p>
+    <p class="small">Git Protector <span data-version>1.4.0</span><br>© 2026 Arif Mahmud Sisir. Open source, MIT license.</p>
   </div>
 </footer>
 <script src="script.js"></script>
