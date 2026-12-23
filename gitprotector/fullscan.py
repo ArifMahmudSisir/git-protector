@@ -24,11 +24,10 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import remediate, scanner, workers
+from . import gitutil, remediate, scanner, workers
 from .progress import QUIET
 from .rules import HIGH_CONFIDENCE_RULES, Finding, RANK
 
-MAX_FILE = 2 * 1024 * 1024
 PACKAGE_DIRS = {"node_modules", "site-packages", ".venv", "venv", "env", "bower_components", ".tox", "dist-packages"}
 ALWAYS_SKIP = {".git", "__pycache__", ".cache", ".npm", ".gradle", ".m2", ".nuget", ".cargo", ".rustup",
                ".pytest_cache", ".mypy_cache", "$Recycle.Bin", "System Volume Information", "$WinREAgent",
@@ -169,7 +168,7 @@ def scheduled_tasks() -> list | None:
     except (OSError, subprocess.SubprocessError):
         pass
     try:
-        text = _run_windows(["schtasks", "/query", "/fo", "csv", "/v"], 120).decode("mbcs", "replace")
+        text = _run_windows([gitutil.program("schtasks"), "/query", "/fo", "csv", "/v"], 120).decode("mbcs", "replace")
     except (OSError, subprocess.SubprocessError):
         return None
     rows = list(csv.reader(text.splitlines()))
@@ -251,7 +250,7 @@ def check_startup() -> list[Finding]:
             except OSError:
                 continue
         try:
-            cron = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10).stdout
+            cron = subprocess.run([gitutil.program("crontab"), "-l"], capture_output=True, text=True, timeout=10).stdout
             for line in cron.splitlines():
                 if line.strip() and not line.startswith("#"):
                     f = _startup_finding("crontab", line)
@@ -381,16 +380,6 @@ def _batches(folders):
         yield batch,
 
 
-def _read(path: str):
-    """The text of a file; only its beginning if it is not text; None if it is too large."""
-    with open(path, "rb") as fh:
-        head = fh.read(8000)
-        if b"\0" in head:
-            return head
-        rest = fh.read(MAX_FILE + 1 - len(head))
-    return None if len(head) + len(rest) > MAX_FILE else head + rest
-
-
 def scan_batch(batch, extra_iocs=()):
     """Runs in a worker process: (files read, files that could not be opened, findings)."""
     read, errors, findings = 0, 0, []
@@ -398,7 +387,7 @@ def scan_batch(batch, extra_iocs=()):
         for name in names:
             path = os.path.join(folder, name)
             try:
-                found = scanner.scan_content(path, _read(path), extra_iocs, known_only=strict)
+                found = scanner.scan_content(path, scanner.read_file(path), extra_iocs, known_only=strict)
                 read += 1
             except OSError:
                 errors += 1

@@ -104,6 +104,26 @@ class GitHooksEndToEnd(unittest.TestCase):
         self.assertEqual(before, self.git("rev-parse", "main", cwd=self.remote).stdout)
         self.assertEqual("push_blocked", self.events()[-1]["type"])
 
+    def test_symbolic_ref_is_understood(self):
+        """Regression: git passes "ref:refs/remotes/origin/main" for origin/HEAD; that must not end the scan."""
+        self.git("remote", "set-head", "origin", "-d", cwd=self.victim, check=False)
+        p = self.git("remote", "set-head", "origin", "main", cwd=self.victim)
+        self.assertNotIn("NOT", p.stderr.upper().replace("NOTE", ""))
+        self.assertNotIn("scan failed", p.stderr)
+        self.assertNotIn("scan failed", self.git("fetch", "origin", cwd=self.victim).stderr)
+
+    def test_symbolic_ref_does_not_hide_malware_in_the_same_update(self):
+        self.attacker_force_push()
+        self.git("-c", "core.hooksPath=/nonexistent", "fetch", "-q", str(self.remote), "main", cwd=self.victim)
+        evil = self.git("rev-parse", "FETCH_HEAD", cwd=self.victim).stdout.strip()
+        zero = "0" * 40
+        for lines in ([f"{zero} ref:refs/remotes/origin/main refs/remotes/origin/HEAD", f"{zero} {evil} refs/remotes/origin/x"],
+                      [f"ref:refs/remotes/origin/main {evil} refs/remotes/origin/HEAD"]):
+            p = subprocess.run([sys.executable, "-m", "gitprotector", "hook", "reference-transaction", "prepared"],
+                               cwd=self.victim, env=self.env, input="\n".join(lines) + "\n", capture_output=True, text=True)
+            self.assertEqual(1, p.returncode, p.stderr)
+            self.assertIn("INCOMING UPDATE BLOCKED", p.stderr)
+
     def test_malware_in_older_commit_is_blocked(self):
         self.write(self.victim, "utils/session.py", samples.SESSION_PY)
         self.git("add", ".", cwd=self.victim)

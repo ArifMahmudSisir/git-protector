@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import builtins
 import json
 import sys
 
-from . import APP_NAME, __version__, config, hooks, progress, remediate, scanner, watcher
+from . import APP_NAME, __version__, config, hooks, progress, remediate, rules, scanner, watcher
+
+
+def print(*args, **kw):  # noqa: A001 - names and code from repositories must not control the terminal
+    builtins.print(*(rules.plain(a) for a in args), **kw)
 
 
 def _tag(f) -> str:
@@ -23,7 +28,7 @@ def _print_report(report, as_json=False) -> None:
                           "findings": [f.to_dict() for f in report.findings]}, indent=2))
         return
     for f in report.findings:
-        where = f.path + (f":{f.line}" if f.line else "")
+        where = rules.plain_line(f.path) + (f":{f.line}" if f.line else "")
         print(f"[{f.severity.upper():8}] {_tag(f)}{where}  {f.title}")
         if f.snippet:
             print(f"           > {f.snippet[:140]}")
@@ -101,7 +106,7 @@ def main(argv=None) -> int:
         if hasattr(sys.stderr, "reconfigure"):
             sys.stderr.reconfigure(errors="replace")
         name = argv[1] if len(argv) > 1 else ""
-        return hooks.run_hook(name, argv[2:], sys.stdin.read() if sys.stdin else "")
+        return hooks.run_hook(name, argv[2:], sys.stdin.buffer.read().decode("utf-8", "replace") if sys.stdin else "")
 
     p = argparse.ArgumentParser(prog="gitprotector", description=f"{APP_NAME} {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -198,7 +203,7 @@ def main(argv=None) -> int:
         else:
             for f in res.findings:
                 tag = _tag(f)
-                print(f"[{f.severity.upper():8}] {tag}{f.path}{':' + str(f.line) if f.line else ''}  {f.title}")
+                print(f"[{f.severity.upper():8}] {tag}{rules.plain_line(f.path)}{':' + str(f.line) if f.line else ''}  {f.title}")
             print(f"\n{res.files:,} files in {(_t.time() - t0) / 60:.1f} min; "
                   f"{len(res.findings)} finding(s).")
         return 2 if any(f.severity in ("high", "critical") for f in res.findings) else 0

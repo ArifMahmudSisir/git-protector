@@ -19,10 +19,12 @@ import re
 import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-from . import config, gitutil
-from .scanner import ScanReport, scan_commits, scan_tree
+from . import __version__, config, gitutil
+from .rules import plain, plain_line
+from .scanner import ScanReport, scan_new, scan_tree
 
 HOOK_NAMES = ("pre-push", "reference-transaction")
 MARKER = "# Managed by Git Protector"
@@ -43,7 +45,8 @@ def scanner_command() -> list[str]:
     python = Path(sys.executable)
     if python.name.lower() == "pythonw.exe":
         python = python.with_name("python.exe")
-    return [str(python), "-m", "gitprotector"]
+    # "-I" and a full path: with "-m", Python would load modules from the repository the hook runs in.
+    return [str(python), "-I", str(Path(__file__).resolve().with_name("__main__.py"))]
 
 
 def _q(value: str) -> str:
@@ -57,10 +60,7 @@ def _posix(path) -> str:
 def _script(name: str, prev_hooks: str | None) -> str:
     cmd = scanner_command()
     exe = _posix(cmd[0])
-    env = ""
-    if not getattr(sys, "frozen", False):
-        env = f"PYTHONPATH={_q(_posix(Path(__file__).resolve().parent.parent))} "
-    call = env + " ".join(_q(_posix(c)) if i == 0 else _q(c) for i, c in enumerate(cmd))
+    call = " ".join(_q(_posix(c)) for c in cmd)
     head = f"""#!/bin/sh
 {MARKER}. Reinstall from the app to update this file.
 gp_scan() {{ {call} "$@"; }}
@@ -249,6 +249,7 @@ def repo_override(repo) -> str | None:
 # ---------------------------------------------------------------- reporting
 
 def _err(text: str = "") -> None:
+    text = plain(text)
     try:
         sys.stderr.write(text + "\n")
     except UnicodeEncodeError:
@@ -258,12 +259,12 @@ def _err(text: str = "") -> None:
 
 def _print_findings(findings, limit=15) -> None:
     for f in findings[:limit]:
-        where = f.path + (f":{f.line}" if f.line else "")
+        where = plain_line(f.path) + (f":{f.line}" if f.line else "")
         commit = f" (commit {f.commit[:8]})" if f.commit else ""
         _err(f"  [{f.severity.upper()}] {where}{commit}")
-        _err(f"      {f.title}")
+        _err(f"      {plain_line(f.title)}")
         if f.snippet:
-            _err(f"      > {f.snippet[:140]}")
+            _err(f"      > {plain_line(f.snippet[:140])}")
     if len(findings) > limit:
         _err(f"  ... and {len(findings) - limit} more (see Activity in Git Protector)")
 
@@ -276,13 +277,69 @@ def _repo_root() -> str:
 
 
 def _lines(stdin_text: str):
-    for line in stdin_text.splitlines():
-        parts = line.split()
+    for line in stdin_text.split("\n"):  # names may hold unusual spaces and line ends; git separates by these two only
+        parts = line.rstrip("\r").split(" ")
         if len(parts) >= 3:
             yield parts
 
 
 # ---------------------------------------------------------------- handlers
+
+KNOWN = ["--branches", "--remotes", "--tags"]  # refs whose commits were checked when they arrived
+
+
+def _peel(repo, shas) -> dict:
+    """{id: (id of what a tag points to, its type)}"""
+    out = gitutil.run(["cat-file", "--batch-check"], cwd=repo, input="".join(f"{s}^{{}}\n" for s in shas)).stdout
+    kinds = {}
+    for sha, line in zip(shas, out.splitlines()):
+        parts = line.split()
+        if len(parts) != 3:
+            raise gitutil.GitError(f"object {sha[:12]} cannot be read")
+        kinds[sha] = (parts[0], parts[1])
+    if len(kinds) != len(shas):
+        raise gitutil.GitError("git did not describe every object")
+    return kinds
+
+
+def _scan_objects(repo, shas, exclude, extra_iocs) -> ScanReport:
+    """Commits, and tags that point straight to a folder. (A tag on a single file cannot be checked out.)"""
+    kinds = list(dict.fromkeys(_peel(repo, shas).values()))
+    commits = [s for s, kind in kinds if kind == "commit"]
+    report = scan_new(repo, commits, exclude, extra_iocs)
+    for tree in (s for s, kind in kinds if kind == "tree"):
+        report.merge(scan_tree(repo, tree, extra_iocs=extra_iocs))
+    if report.truncated:
+        _err("git-protector: this is a very large update. The newest files were checked, but not all older commits.")
+    return report
+
+
+def _passed(repo, updates, cfg, remember=False) -> bool:
+    """Git can announce the same update twice in a row (once more for its packed list of refs). True if exactly this
+    one, under the same settings, passed in the last minutes. Ids stand for content, so nothing can have changed."""
+    key = hashlib.sha256(json.dumps([__version__, repo, sorted(updates), cfg["block_severity"], cfg["extra_iocs"],
+                                     cfg["block_forced_updates"]]).encode()).hexdigest()
+    path = config.data_dir() / "last-passed"
+    try:
+        if remember:
+            path.write_text(key, encoding="ascii")
+            return True
+        return time.time() - path.stat().st_mtime < 600 and path.read_text(encoding="ascii") == key
+    except (OSError, ValueError):
+        return False
+
+
+def _unseen(repo, updates) -> list:
+    """New ids that no branch or tag holds yet, the main branches first."""
+    shas = list(dict.fromkeys(new for _, new, ref in sorted(
+        updates, key=lambda u: not u[2].endswith(("/main", "/master", "/develop")))))
+    if not gitutil.out(["for-each-ref", "--count=1", "refs/heads", "refs/remotes", "refs/tags"], cwd=repo):
+        return shas  # a clone
+    kinds = _peel(repo, shas)
+    commits = [s for s, kind in kinds.values() if kind == "commit"]
+    fresh = set(gitutil.run(["rev-list", "--stdin", "--not", *KNOWN], cwd=repo,
+                            input="".join(f"{s}\n" for s in commits)).stdout.split()) if commits else set()
+    return [s for s in shas if kinds[s][1] != "commit" or kinds[s][0] in fresh]
 
 def handle_pre_push(args, stdin_text: str) -> int:
     cfg = config.load()
@@ -304,8 +361,7 @@ def handle_pre_push(args, stdin_text: str) -> int:
                 forced.append(remote_ref)
         else:
             exclude = [f"--remotes={remote}"] if remote and remote != url else ["--remotes"]
-        report.merge(scan_commits(repo, [local_sha], exclude, cfg["extra_iocs"]))
-        report.merge(scan_tree(repo, local_sha, surface_only=True, extra_iocs=cfg["extra_iocs"]))
+        report.merge(_scan_objects(repo, [local_sha], exclude, cfg["extra_iocs"]))
     if not pushed:
         return 0
     blocking = report.at_least(cfg["block_severity"])
@@ -346,7 +402,9 @@ def handle_reference_transaction(args, stdin_text: str) -> int:
     from_remote = _reflog_from_remote()
     updates = []
     for old, new, ref in (p[:3] for p in _lines(stdin_text)):
-        if gitutil.is_zero(new):
+        # "ref:refs/..." (git 2.46+): the name becomes a pointer to another ref. It brings no commit itself; the ref
+        # it points to has its own line if it changes.
+        if gitutil.is_zero(new) or new.startswith("ref:"):
             continue
         if ref.startswith("refs/remotes/") or (from_remote and ref.startswith(("refs/heads/", "refs/tags/"))):
             updates.append((old, new, ref))
@@ -355,13 +413,10 @@ def handle_reference_transaction(args, stdin_text: str) -> int:
     repo = _repo_root()
     # Commits some ref already holds were checked when they arrived (or were made here),
     # e.g. the remote-tracking update right after a push.
-    news = [n for n in dict.fromkeys(new for _, new, _ in updates)
-            if not gitutil.out(["for-each-ref", "--count=1", f"--contains={n}", "--format=x"], cwd=repo)]
-    if not news:
+    news = _unseen(repo, updates)
+    if not news or _passed(repo, updates, cfg):
         return 0
-    report = scan_commits(repo, news, ["--all"], cfg["extra_iocs"])
-    for new in news:
-        report.merge(scan_tree(repo, new, surface_only=True, extra_iocs=cfg["extra_iocs"]))
+    report = _scan_objects(repo, news, KNOWN, cfg["extra_iocs"])
     forced = [ref for old, new, ref in updates
               if ref.startswith("refs/remotes/") and not gitutil.is_zero(old)
               and gitutil.has_commit(old) and not gitutil.is_ancestor(old, new)]
@@ -395,6 +450,7 @@ def handle_reference_transaction(args, stdin_text: str) -> int:
         _err(f"git-protector: incoming commits have {len(report.findings)} lower-severity warning(s):")
         _print_findings(report.findings, limit=5)
         config.append_event({"type": "fetch_warning", "message": "Incoming update had warnings", **event})
+    _passed(repo, updates, cfg, remember=True)
     return 0
 
 
@@ -404,10 +460,19 @@ def run_hook(name: str, args, stdin_text: str) -> int:
             return handle_pre_push(args, stdin_text)
         if name == "reference-transaction":
             return handle_reference_transaction(args, stdin_text)
-    except Exception as exc:  # a scanner bug must not lock the user out of git
-        _err(f"git-protector: scan failed ({exc}); allowed without scanning.")
-        config.append_event({"type": "error", "message": f"{name} scan failed: {exc}"})
+    except Exception as exc:
+        # Letting it through would mean that breaking the scan is all an attacker needs to do.
+        allow = os.environ.get("GITPROTECTOR_ALLOW") == "1"
+        _err(f"git-protector: {COULD_NOT_CHECK} ({type(exc).__name__}: {exc}).")
+        _err("  Allowed because GITPROTECTOR_ALLOW=1." if allow else
+             "  Stopped to be safe. If you trust it, set GITPROTECTOR_ALLOW=1 for this one command.")
+        config.append_event({"type": "error", "message": f"{name}: {COULD_NOT_CHECK}: {exc}"
+                             + (" (allowed by user override)" if allow else "")})
+        return 0 if allow else 1
     return 0
+
+
+COULD_NOT_CHECK = "this could not be checked"
 
 
 def severity_label(sev: str) -> str:

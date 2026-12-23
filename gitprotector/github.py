@@ -33,7 +33,7 @@ from . import __version__, config, gitutil, remediate, workers
 from .progress import QUIET
 from .remediate import ActionResult
 from .rules import HIGH_CONFIDENCE_RULES, NODE_ODD_FILE, RANK, Finding
-from .scanner import MAX_BLOB, scan_content
+from .scanner import MAX_BLOB, scan_content, size_limit
 
 API = "https://api.github.com"
 WEB = "https://github.com/"
@@ -185,7 +185,7 @@ def _run_stoppable(args, cwd, env, cancel) -> None:
         gitutil.run(args, cwd=cwd, env=env)
         return
     own_group = {"creationflags": gitutil._NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
-    proc = subprocess.Popen(["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    proc = subprocess.Popen([gitutil.program("git"), *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, **own_group)
     while True:
         try:
@@ -194,7 +194,7 @@ def _run_stoppable(args, cwd, env, cancel) -> None:
         except subprocess.TimeoutExpired:
             if cancel.is_set():
                 if os.name == "nt":
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
+                    subprocess.run([gitutil.program("taskkill"), "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
                                    creationflags=gitutil._NO_WINDOW)
                 else:
                     try:
@@ -334,7 +334,8 @@ class RepoClone:
             for start in range(0, len(todo), CHUNK):
                 check()
                 part = todo[start:start + CHUNK]
-                blobs = gitutil.read_blobs([b for _, b in part], cwd=self.dir, max_size=MAX_BLOB)
+                blobs = gitutil.read_blobs([b for _, b in part], cwd=self.dir,
+                                           max_size={b: size_limit(p) for p, b in part})
                 items = [(path, blobs.get(blob)) for path, blob in part]
                 if not shared:
                     keep(part, check_files(items, self.iocs))
@@ -381,8 +382,10 @@ class RepoClone:
     def _side_files(self, path: str, blob: str, files: dict) -> set:
         """The obfuscated file that an injected "node init && ..." script runs."""
         try:
-            scripts = json.loads(self.blob(blob).decode("utf-8", "replace")).get("scripts") or {}
-        except (ValueError, AttributeError):
+            scripts = json.loads(self.blob(blob).decode("utf-8", "replace")).get("scripts")
+        except (ValueError, AttributeError, RecursionError):
+            return set()
+        if not isinstance(scripts, dict):
             return set()
         folder = path.rpartition("/")[0]
         out = set()

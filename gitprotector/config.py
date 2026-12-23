@@ -75,7 +75,7 @@ def append_event(event: dict) -> None:
     event = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), **event}
     line = json.dumps(event, ensure_ascii=False) + "\n"
     try:
-        with open(events_path(), "a", encoding="utf-8") as fh:
+        with open(events_path(), "a", encoding="utf-8", errors="replace") as fh:
             fh.write(line)
     except OSError as exc:  # never let logging break a git command
         print(f"git-protector: could not write activity log: {exc}", file=sys.stderr)

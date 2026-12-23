@@ -46,6 +46,8 @@ def check_repo(repo: str) -> dict:
     if proc.returncode == 0:
         msg = "History rewritten on remote (force-push)" if "force-push" in err else "Remote checked: nothing malicious incoming"
         return {"status": "warning" if "git-protector: WARNING" in err else "ok", "message": msg, "time": stamp}
+    if hooks.COULD_NOT_CHECK in err:
+        return {"status": "error", "message": "An update could not be checked, so it was not accepted", "time": stamp}
     if "git-protector" in err:
         return {"status": "blocked", "message": "Malicious update blocked", "time": stamp}
     last = err.splitlines()[-1] if err else f"git fetch exited {proc.returncode}"
@@ -71,8 +73,9 @@ def scan_local(repo: str) -> dict | None:
     from . import scanner
     try:
         report = scanner.scan_repo(repo, config.load()["extra_iocs"])
-    except Exception:
-        return None
+    except Exception as exc:
+        return {"status": "error", "message": f"Your files could not be checked: {exc}"[:200],
+                "time": time.strftime("%H:%M:%S")}
     from .rules import WARN_ONLY_RULES
     bad = [f for f in report.at_least("high") if f.rule not in WARN_ONLY_RULES]
     if not bad:

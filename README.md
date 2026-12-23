@@ -157,7 +157,7 @@ gitprotector add <repo>
 gitprotector watch [--once] [--interval MIN]
 ```
 If a flagged push is a false alarm, push once with `GITPROTECTOR_ALLOW=1` set. The push is
-allowed and logged. There is deliberately no allow-list file inside repositories, because
+allowed and logged. The same setting lets one git command through when it could not be checked. There is deliberately no allow-list file inside repositories, because
 malware could add one.
 
 ## How it works
@@ -176,6 +176,11 @@ previous setting.
 - `git push --no-verify` skips the push check. Malware already running on your computer can
   also turn the hooks off. This tool keeps infected code out; it is not an antivirus.
 - The self-check catches ordinary tampering. Malware running as your user could also change its records.
+- If something cannot be checked, it is stopped. `GITPROTECTOR_ALLOW=1` lets that one git command through.
+- In very large updates (over 500 commits or 8,000 changed files) the newest version of the files is checked, but not every
+  older commit. Code files over 8 MB are only reported as too large to check.
+- `git fetch <address>` without a named remote only fills `FETCH_HEAD`, which git does not announce to hooks. Use
+  `git pull` or a named remote.
 - The rules are heuristics. They can raise false alarms, and new malware variants can be missed.
 
 ## Development

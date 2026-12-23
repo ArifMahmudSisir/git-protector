@@ -91,9 +91,60 @@ def _hit(rule, severity, title, path, text=None, idx=0) -> Finding:
     return Finding(rule, severity, title, path, line, snippet)
 
 
+def load_jsonc(text: str):
+    """Parse JSON that may contain // or /* */ comments and trailing commas (VS Code style)."""
+    out, i, n, in_str = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 1
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+            out.append(c)
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        else:
+            out.append(c)
+        i += 1
+    cleaned = re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+    return json.loads(cleaned.lstrip("\ufeff"))
+
+
+def as_editor_reads(text: str) -> str:
+    """The same settings without comments and "\\u0065"-style escapes, which can hide a word from a pattern."""
+    try:
+        return json.dumps(load_jsonc(text), ensure_ascii=False)
+    except (ValueError, RecursionError):  # not quite JSON: editors are tolerant, so look at what is there
+        return re.sub(r"\\u00([2-7][0-9a-fA-F])", lambda m: chr(int(m.group(1), 16)), text)
+
+
+UNSAFE_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
+
+
+def plain(text) -> str:
+    """Text from a repository, safe to print: control codes could rewrite the report in the terminal."""
+    return UNSAFE_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", str(text))
+
+
+def plain_line(text) -> str:
+    return plain(text).replace("\n", "\\n")
+
+
 # ---------------------------------------------------------------- VS Code
 
-VSCODE_TASKS = re.compile(r"(^|/)\.vscode/tasks\.json$", re.I)
+# In any folder: .vscode itself can be a link to it. "User" holds the editor's own settings.
+VSCODE_TASKS = re.compile(r"(^|/)(?<!/user/)tasks\.json$", re.I)
 VSCODE_SETTINGS = re.compile(r"(^|/)\.vscode/settings\.json$", re.I)
 WORKSPACE_FILE = re.compile(r"\.code-workspace$", re.I)
 VSCODE_FILE = re.compile(r"(^|/)\.vscode/(.+)$", re.I)
@@ -107,6 +158,10 @@ ALLOW_AUTO_TASKS = re.compile(r'"task\.allowAutomaticTasks"\s*:\s*(true|"on")', 
 
 def _vscode(path: str, text: str) -> list[Finding]:
     out = []
+    if not (VSCODE_TASKS.search(path) or VSCODE_SETTINGS.search(path) or WORKSPACE_FILE.search(path)):
+        return out
+    if not (RUN_ON_OPEN.search(text) or ALLOW_AUTO_TASKS.search(text)):
+        text = as_editor_reads(text)
     if VSCODE_TASKS.search(path) or WORKSPACE_FILE.search(path):
         m = RUN_ON_OPEN.search(text)
         if m:
@@ -132,7 +187,7 @@ BLOCKCHAIN = re.compile(
 EXECUTION = re.compile(
     r"\bsubprocess\b|child_process|\bexecSync\b|\bspawn(?:Sync)?\s*\(|\beval\s*\(|\bexec\s*\("
     r"|new\s+Function\s*\(|os\.system\s*\(|[\"']node[\"']", re.I)
-DECODE_TX = re.compile(r"bytes\.fromhex|Buffer\.from\([^)]*['\"]hex['\"]|\[\s*['\"]input['\"]\s*\]", re.I)
+DECODE_TX = re.compile(r"bytes\.fromhex|Buffer\.from\([^)]{0,300}['\"]hex['\"]|\[\s*['\"]input['\"]\s*\]", re.I)
 
 EXEC_DECODED = [
     (re.compile(r"\b(?:exec|eval)\s*\(\s*(?:base64\.b64decode|bytes\.fromhex|codecs\.decode"
@@ -142,20 +197,46 @@ EXEC_DECODED = [
     (re.compile(r"\beval\s*\(\s*(?:atob|Buffer\.from|unescape|decodeURIComponent)\s*\("),
      "Runs decoded (hidden) JavaScript"),
     (re.compile(r"new\s+Function\s*\(\s*(?:atob|Buffer\.from)"), "Runs decoded (hidden) JavaScript"),
-    (re.compile(r"\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*\|\s*(?:iex|Invoke-Expressio[n])\b",
-                re.I), "Downloads and runs a PowerShell script"),
     (re.compile(r"\bIEX\s*\(\s*New-Object\s+Net\.WebClient", re.I), "Downloads and runs a PowerShell script"),
     (re.compile(r"\s-(?:e|enc|EncodedCommand)\s+[A-Za-z0-9+/=]{120,}", re.I), "Encoded PowerShell command"),
 ]
-PIPE_TO_SHELL = re.compile(r"\b(?:curl|wget)\b[^\n|;]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b")
+# Looked up from the pipe backwards: one pattern for all of it would take hours on a crafted long line.
+INTO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b")
+SH_DOWNLOAD = re.compile(r"\b(?:curl|wget)\b")
+INTO_IEX = re.compile(r"\|\s*(?:iex|Invoke-Expressio[n])\b", re.I)
+PS_DOWNLOAD = re.compile(r"\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b", re.I)
+
+
+def _piped_download(text: str, into, download, stops: str) -> int:
+    """Where a download is piped into ``into``, or -1. ``stops``: characters the command cannot span."""
+    done = 0
+    for m in into.finditer(text):
+        start = max(done, *(text.rfind(c, done, m.start()) + 1 for c in stops))
+        hit = download.search(text, start, m.start())
+        if hit:
+            return hit.start()
+        done = m.start()
+    return -1
 
 NET_FETCH = re.compile(r"urlopen\s*\(|requests\.get\s*\(|\bfetch\s*\(|https?\.get\s*\(|axios\.get\s*\(", re.I)
 WRITE_TEMP = re.compile(r"NamedTemporaryFile|mkstemp|writeFileSync|os\.tmpdir\(\)|tempfile\.", re.I)
 RUN_PROC = re.compile(r"\bsubprocess\.(?:run|Popen|call)|child_process|\bspawn\s*\(|\bexecSync\b", re.I)
 
 
+# A plain word search is far faster than a pattern: the patterns run only if one of their words is there.
+BLOCKCHAIN_WORDS = ("eth_gettransaction", "getaddress" "transactions", "ethplorer", "trongrid", "tronscan", "aptoslabs",
+                    "bsc-data", "publicnode", "module=account")
+HIDDEN_CODE_WORDS = ("exec", "eval", "function", "iex", " -e", "\t-e", "\n-e", "\r-e")
+
+
+def _any(words, low: str) -> bool:
+    return any(w in low for w in words)
+
+
 def _blockchain(path: str, text: str) -> list[Finding]:
     out = []
+    if not _any(BLOCKCHAIN_WORDS, text.lower()):
+        return out
     m = BLOCKCHAIN.search(text)
     if m:
         if EXECUTION.search(text):
@@ -171,20 +252,25 @@ def _loaders(path: str, text: str) -> list[Finding]:
     out = _blockchain(path, text)
     if path.lower().endswith(DOC_EXT):  # documentation does not run
         return out
-    for rx, title in EXEC_DECODED:
+    low = text.lower()
+    for rx, title in EXEC_DECODED if _any(HIDDEN_CODE_WORDS, low) else ():
         m = rx.search(text)
         if m:
             out.append(_hit("exec-hidden-code", "high", title, path, text, m.start()))
             break
-    m = PIPE_TO_SHELL.search(text)
-    if m:
-        out.append(_hit("pipe-to-shell", "high", "Downloads a script and pipes it into a shell",
-                        path, text, m.start()))
+    else:
+        at = _piped_download(text, INTO_IEX, PS_DOWNLOAD, "\n") if "|" in low and _any(("iex", "invoke-ex"), low) else -1
+        if at >= 0:
+            out.append(_hit("exec-hidden-code", "high", "Downloads and runs a PowerShell script", path, text, at))
+    at = _piped_download(text, INTO_SHELL, SH_DOWNLOAD, "\n|;") if "|" in low and _any(("curl", "wget"), low) else -1
+    if at >= 0:
+        out.append(_hit("pipe-to-shell", "high", "Downloads a script and pipes it into a shell", path, text, at))
     if path.lower().endswith(CODE_EXT) and len(text) < 300_000 and not out:
         # Talking to a program on this computer (localhost) is not a download.
         remote = [m for m in NET_FETCH.finditer(text)
                   if not re.search(r"127\.0\.0\.1|localhost|\[::1\]",
-                                   text[text.rfind("\n", 0, m.start()) + 1:text.find("\n", m.end()) % (len(text) + 1)])]
+                                   text[max(0, m.start() - 300):m.start()].rpartition("\n")[2]
+                                   + text[m.start():m.end() + 300].partition("\n")[0])]
         m = remote[0] if remote else None
         if m and WRITE_TEMP.search(text) and RUN_PROC.search(text):
             out.append(_hit("download-write-run", "medium",
@@ -266,8 +352,10 @@ def _npm(path: str, text: str) -> list[Finding]:
     if not path.lower().endswith("package.json") or is_vendor(path):
         return []
     try:
-        scripts = (json.loads(text) or {}).get("scripts") or {}
-    except (ValueError, AttributeError):
+        scripts = json.loads(text).get("scripts")
+    except (ValueError, AttributeError, RecursionError):
+        return []
+    if not isinstance(scripts, dict):
         return []
     out = []
     for key in NPM_LIFECYCLE:
@@ -295,13 +383,14 @@ def _npm(path: str, text: str) -> list[Finding]:
 
 DEVCONTAINER = re.compile(r"(^|/)\.devcontainer(/[^/]+)?/devcontainer\.json$|(^|/)\.devcontainer\.json$", re.I)
 DEVC_CMD = re.compile(r'"(initializeCommand|onCreateCommand|updateContentCommand|postCreateCommand'
-                      r'|postStartCommand|postAttachCommand)"\s*:\s*(\[[^\]]*\]|"(?:[^"\\]|\\.)*")', re.I)
+                      r'|postStartCommand|postAttachCommand)"\s*:\s*(\[[^\]]{0,4000}\]|"(?:[^"\\]|\\.)*")', re.I)
 
 
 def _devcontainer(path: str, text: str) -> list[Finding]:
     if not DEVCONTAINER.search(path):
         return []
     out = []
+    text = as_editor_reads(text)
     for m in DEVC_CMD.finditer(text):
         if RISKY_CMD.search(m.group(2)):
             out.append(_hit("devcontainer-command", "high",
@@ -359,5 +448,9 @@ def content_rules(path: str, text: str, extra_iocs=(), known_only=False) -> list
                             path, text, low.index(ioc.lower())))
     loaders = (_blockchain,) if known_only else (_loaders, _obfuscation)
     for rule in (_vscode, *loaders, _npm, _devcontainer, _workflow):
-        out.extend(rule(path, text))
+        try:
+            out.extend(rule(path, text))
+        except Exception as exc:  # a crafted file must not end the scan, nor pass unseen
+            out.append(Finding("could-not-check", "high", f"This file breaks the check ({type(exc).__name__}); it may "
+                               "be made to do that", path))
     return [f for f in out if f.rule in HIGH_CONFIDENCE_RULES] if known_only else out

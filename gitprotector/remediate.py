@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import config
 from .progress import QUIET
-from .rules import NODE_ODD_FILE, NPM_LIFECYCLE, RISKY_CMD, norm_path
+from .rules import NODE_ODD_FILE, NPM_LIFECYCLE, RISKY_CMD, load_jsonc, norm_path
 
 TAG = "[Git Protector]"
 SUFFIX = ".quarantined"  # stored copies get this so they can't be run or imported
@@ -128,6 +128,9 @@ def restore(vault_id: str) -> ActionResult:
         stored = d / "files" / (item["path"] + SUFFIX)
         target = root / item["path"]
         try:
+            if not _inside(root, target):
+                res.errors.append(f"{item['path']}: a link now leads outside the project; not restored")
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             os.chmod(stored, 0o600)
             if target.exists():
@@ -156,36 +159,6 @@ def purge(vault_id: str) -> None:
 
 # ---------------------------------------------------------------- neutralizers
 
-def _load_jsonc(text: str):
-    """Parse JSON that may contain // or /* */ comments and trailing commas (VS Code style)."""
-    out, i, n, in_str = [], 0, len(text), False
-    while i < n:
-        c = text[i]
-        if in_str:
-            out.append(c)
-            if c == "\\" and i + 1 < n:
-                out.append(text[i + 1])
-                i += 1
-            elif c == '"':
-                in_str = False
-        elif c == '"':
-            in_str = True
-            out.append(c)
-        elif text.startswith("//", i):
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        elif text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            i = n if end == -1 else end + 2
-            continue
-        else:
-            out.append(c)
-        i += 1
-    cleaned = re.sub(r",(\s*[}\]])", r"\1", "".join(out))
-    return json.loads(cleaned.lstrip("\ufeff"))
-
-
 def _bad_task(t) -> bool:
     if not isinstance(t, dict):
         return False
@@ -206,9 +179,16 @@ def _neutralize_tasks(data: dict) -> tuple[dict, list]:
 
 def neutralize_text(rel: str, text: str):
     """Return (new_text, description) or (None, reason) if the file should be quarantined whole."""
+    try:
+        return _neutralize(rel, text)
+    except (AttributeError, TypeError, ValueError, RecursionError):  # made to break a clean-up
+        return None, "unusual structure"
+
+
+def _neutralize(rel: str, text: str):
     low = rel.lower()
     try:
-        data = _load_jsonc(text)
+        data = load_jsonc(text)
     except ValueError:
         return None, "not valid JSON"
     if re.search(r"(^|/)\.vscode/tasks\.json$", low) or low.endswith(".code-workspace"):
@@ -329,7 +309,7 @@ def fix_references(root: Path, removed: list[str], vault: Vault | None, res: Act
                 continue
             full = Path(dirpath) / fn
             rel = norm_path(os.path.relpath(full, root))
-            if rel in removed_set:
+            if rel in removed_set or not _inside(root, full):
                 continue
             try:
                 text = full.read_text(encoding="utf-8")
@@ -358,6 +338,15 @@ def fix_references(root: Path, removed: list[str], vault: Vault | None, res: Act
 
 
 # ---------------------------------------------------------------- main entry
+
+def _inside(root: Path, target: Path) -> bool:
+    """False for links and for anything that a link leads out of the project."""
+    real_root, real = os.path.realpath(root), os.path.realpath(target)
+    try:
+        return not os.path.islink(target) and os.path.commonpath([real_root, real]) == real_root
+    except ValueError:  # another drive
+        return False
+
 
 def _safe_target(root: Path, rel: str) -> Path | None:
     rel = norm_path(rel)
@@ -489,16 +478,19 @@ def act(root, paths, action: str, reason: str = "", progress=QUIET) -> ActionRes
             res.warnings.append(f"{rel}: not touched: {why}. If it is really infected, reinstall that package or app.")
             continue
         target = _safe_target(root, rel)
+        if os.path.islink(root / rel):
+            res.warnings.append(f"{rel}: is a link, so it was not changed. Check where it leads, then delete it by hand.")
+            continue
         if target is None:
             res.warnings.append(f"{rel}: not on disk here (it may exist only in git history); nothing changed")
             continue
+        from .scanner import read_file, scan_content
         # Safety: judge the file as it is on disk NOW, never by an old or remote-branch finding.
         try:
-            data = target.read_bytes() if target.stat().st_size <= 2 * 1024 * 1024 else None
+            data = read_file(target)
         except OSError as exc:
             res.errors.append(f"{rel}: {exc}")
             continue
-        from .scanner import scan_content
         if data is not None and not scan_content(rel, data):
             res.skipped.append(rel)
             continue

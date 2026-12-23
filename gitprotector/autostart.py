@@ -21,7 +21,7 @@ def _launch_command() -> list[str]:
     if os.name == "nt":
         pyw = python.with_name("pythonw.exe")
         python = pyw if pyw.exists() else python
-    return [str(python), "-m", "gitprotector", "--background"]
+    return [str(python), str(Path(__file__).resolve().with_name("__main__.py")), "--background"]
 
 
 def _entry_file() -> Path:
