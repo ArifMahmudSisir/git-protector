@@ -177,8 +177,9 @@ cd GitProtector &amp;&amp; ./install.sh</pre></li>
   <h2>Code signing policy</h2>
   <p>Windows releases are not signed yet. We are preparing an application to SignPath Foundation. Once it is accepted: free code signing provided by <a href="https://about.signpath.io">SignPath.io</a>, certificate by <a href="https://signpath.org">SignPath Foundation</a>.</p>
   <p>Author, reviewer and approver: <a href="https://github.com/ArifMahmudSisir">Arif Mahmud Sisir</a>. Every release is built from the public source code and approved by hand.</p>
-  <h3>Privacy</h3>
+  <h3 id="privacy">Privacy</h3>
   <p>Git Protector has no telemetry and sends nothing to its author. It connects to the git servers of repositories you choose to watch, and to GitHub when you use the GitHub tab.</p>
+  <p>This website asks for your name, email and profession before a download, to know who uses Git Protector. We save them with the date and the file you chose, on our own server, and do not share them. Your browser remembers only that you filled in the form.</p>
 </section>
 </main>
 
@@ -192,6 +193,27 @@ cd GitProtector &amp;&amp; ./install.sh</pre></li>
     <p class="small">Git Protector <span data-version>1.4.3</span><br>© 2026 Arif Mahmud Sisir. Open source, MIT license.</p>
   </div>
 </footer>
+
+<dialog id="register" aria-labelledby="register-title">
+  <form novalidate>
+    <h2 id="register-title">Before you download</h2>
+    <p class="small">Tell us who uses Git Protector. You are asked only once in this browser.</p>
+    <label for="reg-name">Name</label>
+    <input id="reg-name" name="name" autocomplete="name" maxlength="100" required aria-describedby="reg-name-error">
+    <p class="error" id="reg-name-error"></p>
+    <label for="reg-email">Email</label>
+    <input id="reg-email" name="email" type="email" autocomplete="email" maxlength="254" required aria-describedby="reg-email-error">
+    <p class="error" id="reg-email-error"></p>
+    <label for="reg-profession">Profession</label>
+    <input id="reg-profession" name="profession" list="professions" autocomplete="organization-title" maxlength="100" required aria-describedby="reg-profession-error">
+    <datalist id="professions"><option>Software developer</option><option>Student</option><option>DevOps engineer</option><option>Security engineer</option><option>Team lead</option><option>Teacher</option><option>Designer</option></datalist>
+    <p class="error" id="reg-profession-error"></p>
+    <div class="trap" aria-hidden="true"><label>Website <input name="website" tabindex="-1" autocomplete="off"></label></div>
+    <p class="small">Saved on our own server and not shared. <a href="#privacy">Privacy</a></p>
+    <p class="form-actions"><button class="button" type="submit">Download</button><button class="quiet" type="button">Cancel</button></p>
+    <p class="status" role="status"></p>
+  </form>
+</dialog>
 <script src="script.js"></script>
 </body>
 </html>

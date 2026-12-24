@@ -1,0 +1,20 @@
+[Unit]
+Description=Git Protector website: download form
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/gitprotector-site/registrations.py serve --db /var/lib/gitprotector/registrations.db
+DynamicUser=yes
+StateDirectory=gitprotector
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

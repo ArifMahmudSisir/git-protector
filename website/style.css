@@ -1,10 +1,10 @@
 :root {
   --bg: #f7f9f6; --band: #e4eee7; --ink: #14251d; --soft: #4c6056; --line: #c5d3ca;
-  --green: #0f6f50; --on-green: #ffffff; --term: #10231b; --term-ink: #d5e6dc; --alert: #ff9d8a;
+  --green: #0f6f50; --on-green: #ffffff; --term: #10231b; --term-ink: #d5e6dc; --alert: #ff9d8a; --error: #b3261e;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #0e1713; --band: #15241d; --ink: #e6efe9; --soft: #a3b8ad; --line: #2e4339; --green: #4cc79b; --on-green: #08140f; --term: #070d0a; }
+  :root { --bg: #0e1713; --band: #15241d; --ink: #e6efe9; --soft: #a3b8ad; --line: #2e4339; --green: #4cc79b; --on-green: #08140f; --term: #070d0a; --error: #ff9d8a; }
 }
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; }
@@ -77,6 +77,21 @@ details { border-bottom: 1px solid var(--line); }
 summary { cursor: pointer; font-weight: 650; padding-block: 1rem; }
 footer { border-top: 1px solid var(--line); padding-block: 3rem; }
 footer .small { align-self: end; justify-self: end; text-align: right; }
+
+dialog { width: min(28rem, 100% - 2rem); padding: 1.75rem; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink); }
+dialog::backdrop { background: #07100ccc; }
+dialog h2 { font-size: 1.5rem; margin-bottom: .5rem; }
+dialog label { display: block; font-weight: 650; margin-bottom: .3rem; }
+dialog input { width: 100%; font: inherit; color: inherit; background: transparent; border: 1px solid var(--soft); border-radius: 6px; padding: .6rem .75rem; }
+dialog input[aria-invalid="true"] { border-color: var(--error); }
+.error, .status { font-size: .92rem; min-height: 1.5em; margin: .15rem 0 .4rem; }
+.error { color: var(--error); }
+.status { margin: 0; }
+.form-actions { display: flex; gap: 1rem; margin-bottom: .5rem; }
+.form-actions button { font: inherit; font-weight: 650; border: 0; cursor: pointer; }
+.form-actions button:disabled { opacity: .6; cursor: default; }
+.quiet { background: none; color: var(--ink); padding: .75rem .5rem; text-decoration: underline; text-underline-offset: .2em; }
+.trap { position: absolute; left: -999rem; }
 
 @media (max-width: 800px) {
   section { padding-block: 2.75rem; }
