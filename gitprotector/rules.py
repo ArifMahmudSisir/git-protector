@@ -36,6 +36,8 @@ class Finding:
     commit: str = ""
     # "" = files on disk / checked-out commit; "remote:origin/main" = only in a remote branch
     location: str = ""
+    # The user marked this exact file as a false alarm: a warning, never a reason to block or remove
+    trusted: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -45,7 +47,7 @@ class Finding:
         return cls(
             rule=d.get("rule", ""), severity=d.get("severity", "medium"), title=d.get("title", ""),
             path=d.get("path", ""), line=int(d.get("line") or 0), snippet=d.get("snippet", ""),
-            commit=d.get("commit", ""), location=d.get("location", ""),
+            commit=d.get("commit", ""), location=d.get("location", ""), trusted=d.get("trusted") is True,
         )
 
 
@@ -278,11 +280,137 @@ def _loaders(path: str, text: str) -> list[Finding]:
     return out
 
 
+# ---------------------------------------------------------------- code that comes from the network
+
+BUILD_CONFIG = re.compile(r"\.config\.(?:js|cjs|mjs|ts|cts|mts)$", re.I)  # runs at every build
+RUNS_TEXT = re.compile(r"(?<![\w$.])(?:(?:globalThis|window|global|self)\s*\.\s*)?eval\s*\(|\(\s*0\s*,\s*eval\s*\)\s*\("
+                       r"|\bnew\s+Function\s*\(|\brunIn(?:This|New)?Context\s*\(")
+RUNS_TEXT_PY = re.compile(r"(?<![\w$.])(?:eval|exec)\s*\(")
+THEN_EVAL = re.compile(r"\.then\s*\(\s*(?:eval|Function)\s*\)")
+OWN_SERVER = re.compile(r"\b(?:fetch|get|urlopen)\s*\(\s*[\"'`](?:/(?!/)|\.{1,2}/|https?://(?:localhost|127\.0\.0\.1|\[::1\])\b)")
+FROM_NET = re.compile(r"(?<![\w$.])fetch\s*\(|(?:globalThis|window)\.fetch\b|node-fetch|\baxios\b|\bundici\b|\bgot\s*[(.]"
+                      r"|\bhttps?\s*\.\s*(?:get|request)\s*\(|XMLHttpRequest|\brequests\s*\.\s*(?:get|post)\s*\("
+                      r"|\burlopen\s*\(|\bhttpx\s*\.")
+HIDDEN_TEXT = re.compile(r"\batob\s*\(|Buffer\.from\([^)\n]{0,200}['\"](?:base64|hex)['\"]|\bb64decode\s*\(|\bfromhex\s*\(")
+STRINGS = re.compile(r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"")
+NAME = re.compile(r"(?<![\w$.])[A-Za-z_$][\w$]*")
+NOT_VALUES = {"await", "async", "new", "return", "const", "let", "var", "import", "require", "function", "if", "else", "typeof",
+              "String", "JSON", "Buffer", "atob", "process", "compile", "eval", "exec", "Function", "true", "false", "null",
+              "None", "True", "False", "str", "bytes", "open", "globals", "locals", "try", "for", "in", "of", "not", "and", "or"}
+IS_FUNCTION = re.compile(r"(?:async\s+)?function\b|(?:async\s*)?(?:\([^()]{0,200}\)|[\w$]{1,60})\s*=>")
+TRACE_BACK = 4000  # characters before a use where its value is looked for
+MAX_RUNS = 500
+
+
+def _expression(text: str, start: int, limit=400) -> str:
+    """The expression that starts here: up to ";", "," or a line end outside brackets."""
+    depth, i, end = 0, start, min(len(text), start + limit)
+    while i < end:
+        c = text[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth < 0:
+                break
+        elif depth == 0 and (c in ";," or (c == "\n" and not text[i:i + 80].lstrip().startswith("."))):
+            break
+        i += 1
+    return text[start:i]
+
+
+def _origin(text: str, at: int, expr: str) -> list[str]:
+    """``expr`` (used at ``at``) and the expressions that its names were given their values by."""
+    out, seen, window = [expr], set(), text[max(0, at - TRACE_BACK):at]
+    for part in out:  # grows while it runs
+        for name in dict.fromkeys(NAME.findall(STRINGS.sub("''", part))[:12]):
+            if name in seen or name in NOT_VALUES or len(seen) >= 30:
+                continue
+            seen.add(name)
+            n = re.escape(name)
+            given = list(re.finditer(rf"(?<![\w$.]){n}\s*(?::\s*[\w<>\[\]]{{1,40}}\s*)?(\+?=)(?![=>])\s*"
+                                     rf"|\{{[^{{}}=]{{0,80}}\b{n}\b[^{{}}=]{{0,80}}\}}\s*(=)(?![=>])\s*", window))[-3:]
+            for m in given:
+                value = _expression(window, m.end())
+                if not IS_FUNCTION.match(value):
+                    out.append(value)
+                if m.group(1) == "+=":  # res.on("data", c => body += c)
+                    out.append(window[max(0, m.start() - 500):m.start()])
+            for m in list(re.finditer(rf"\.then\s*\(\s*(?:async\s*)?\(?\s*{n}\s*\)?\s*=>", window))[-1:]:
+                out.append(window[max(0, m.start() - 500):m.start()].rpartition(";")[2])
+            for m in list(re.finditer(rf"\bas\s+{n}\s*:", window))[-1:]:  # Python: with ... as r:
+                out.append(window[window.rfind("\n", 0, m.start()) + 1:m.start()])
+            m = re.search(rf"\bimport\s+{n}\s+from\s+(['\"][^'\"\n]{{1,80}}['\"])", text[:20000])
+            if m:
+                out.append(m.group(1))
+    return out
+
+
+def _is_code(path: str) -> bool:
+    return path.lower().endswith(CODE_EXT) or "." not in path.rsplit("/", 1)[-1].lstrip(".")
+
+
+def _remote_code(path: str, text: str) -> list[Finding]:
+    """Text from the network that is run as code. Only when the text that runs can be followed back to a download."""
+    if is_vendor(path) or not _is_code(path) or not _any(("eval", "exec", "function", "runin"), text.lower()):
+        return []
+    if not FROM_NET.search(text):
+        return []
+    python = path.lower().endswith(".py")
+    plain_hit = None
+    uses = [(m.start(), m.end()) for m in (RUNS_TEXT_PY if python else RUNS_TEXT).finditer(text)]
+    uses += [(m.start(), -1) for m in THEN_EVAL.finditer(text)]
+    if len(uses) > MAX_RUNS:
+        return [Finding("could-not-check", "high", "Runs text as code in too many places to check", path)]
+    for start, end in uses:
+        if text[text.rfind("\n", 0, start) + 1:start].lstrip().startswith(("//", "#", "*", "/*")):
+            continue
+        if end < 0:
+            expr = text[max(0, start - 500):start].rpartition(";")[2]
+        else:
+            expr = _expression("(" + text[end:end + 400], 0)
+        origin = [OWN_SERVER.sub("", e) for e in _origin(text, start, expr)]
+        if not any(FROM_NET.search(e) for e in origin):
+            continue
+        hidden = any(HIDDEN_TEXT.search(e) for e in origin)
+        if hidden or BUILD_CONFIG.search(path):
+            return [_hit("remote-code-eval", "critical", "Backdoor: downloads code " + (
+                "from a hidden address and runs it" if hidden else "and runs it at every build"), path, text, start)]
+        plain_hit = plain_hit or _hit("remote-code-run", "high", "Runs code that it downloads from the internet",
+                                      path, text, start)
+    return [plain_hit] if plain_hit else []
+
+
+# Code pushed out of sight: an editor shows only the harmless beginning of the line.
+OFFSCREEN = re.compile(r"(?:^|(?<=\S))[ \t]{100,}(?=\S)", re.M)
+OFFSCREEN_CODE = re.compile(r"\beval\b|\bexec\b|\brequire\b|\bimport\b|\bFunction\b|\bfunction\b|\bglobal\b|\bglobalThis\b"
+                            r"|\batob\b|\bfetch\b|child_process|subprocess|_0x|fromCharCode|\bprocess\b")
+
+
+def offscreen(text: str):
+    """(start of the white space, end of the line) of every piece of code hidden far to the right."""
+    for m in OFFSCREEN.finditer(text):
+        end = text.find("\n", m.end())
+        end = len(text) if end < 0 else end
+        rest = text[m.end():min(end, m.end() + 4000)]
+        if not rest.startswith(("//", "#", "/*", "*", "\\")) and (end - m.end() >= 300 or OFFSCREEN_CODE.search(rest)):
+            yield m.start(), end
+
+
+def _offscreen(path: str, text: str) -> list[Finding]:
+    if is_vendor(path) or not _is_code(path):
+        return []
+    for start, end in offscreen(text):
+        code = start + len(text[start:end]) - len(text[start:end].lstrip())
+        return [_hit("offscreen-code", "high", "Code hidden far to the right of the visible text", path, text, code)]
+    return []
+
+
 # Rules that match the incident's malware itself (few false alarms anywhere). Everything else is a
 # heuristic: shown for review, but never acted on in bulk and not reported inside installed packages.
 HIGH_CONFIDENCE_RULES = {"known-malware", "blockchain-payload", "vscode-autorun-task", "vscode-allow-auto-tasks",
                          "vscode-hidden-script", "npm-script-side-file", "devcontainer-command",
-                         "workflow-secrets-dump", "workflow-exfiltration"}
+                         "workflow-secrets-dump", "workflow-exfiltration", "remote-code-eval"}
 
 # A leak, not an attack: reported everywhere, but never a reason to refuse a fetch/pull/clone.
 WARN_ONLY_RULES = {"secrets-file-committed"}
@@ -446,7 +574,7 @@ def content_rules(path: str, text: str, extra_iocs=(), known_only=False) -> list
         if ioc and ioc.lower() in low:
             out.append(_hit("known-malware", "critical", f"Contains a known malware indicator ({ioc[:24]})",
                             path, text, low.index(ioc.lower())))
-    loaders = (_blockchain,) if known_only else (_loaders, _obfuscation)
+    loaders = (_blockchain, _remote_code) if known_only else (_loaders, _remote_code, _offscreen, _obfuscation)
     for rule in (_vscode, *loaders, _npm, _devcontainer, _workflow):
         try:
             out.extend(rule(path, text))

@@ -143,6 +143,27 @@ macOS apps can only be built on a Mac. With Python 3.10+ from python.org, run `s
 
 Git 2.28 or newer is required (for the `reference-transaction` hook).
 
+## False alarms
+
+If you checked a flagged file by hand and it is safe, mark it as a false alarm: in the app, or with
+
+```
+gitprotector trust add FILE      (shows what was found and asks; --rule R marks only that rule)
+gitprotector trust list
+gitprotector trust remove ID
+```
+
+A marked file no longer blocks a push or an incoming update, but each time it is in one you get a warning to check it
+again. The mark is only for that exact content: when the file changes, or something else is found in it, it is blocked
+again. Known malware can never be marked. Marks are kept on this computer only.
+
+## Updates
+The app looks for a new version a few times a day and asks before it installs anything. Choose **Later** to be asked again
+the next day, or turn it off in Settings. On Linux it downloads and checks the file and shows the command to install it.
+
+Every update is signed with a key that is kept offline from GitHub, and the app refuses anything else, also an older version.
+Someone who breaks into the GitHub account can therefore not send you an update.
+
 ## Command line
 On Windows the command is `scanner\gitprotector-cli.exe` in the app folder; on Linux `install.sh` links it as `gitprotector`.
 ```
@@ -153,10 +174,11 @@ gitprotector fullscan [--deep] [--root FOLDER]... [--json]
 gitprotector clean <folder> [--quarantine | --delete] [--yes]
 gitprotector github list | scan | clean [--repo OWNER/NAME]... [--owned] [--history] [--dry-run] [--yes]
 gitprotector selfcheck
+gitprotector update [--install]
 gitprotector add <repo>
 gitprotector watch [--once] [--interval MIN]
 ```
-If a flagged push is a false alarm, push once with `GITPROTECTOR_ALLOW=1` set. The push is
+To let one flagged push through without marking anything, push once with `GITPROTECTOR_ALLOW=1` set. The push is
 allowed and logged. The same setting lets one git command through when it could not be checked. There is deliberately no allow-list file inside repositories, because
 malware could add one.
 
@@ -191,6 +213,14 @@ pip install -r packaging/requirements.txt    # tray icon and build tools
 python packaging/build.py                    # build executables
 ```
 To build the Linux version from Windows, see `packaging/build-linux.sh` (uses Docker).
+
+### Release a new version
+```sh
+python packaging/release.py keygen                   # once: makes the key that signs updates
+python packaging/release.py 1.6.0 "What is new"      # tests, builds, signs, asks, publishes
+```
+It needs Windows, Docker Desktop and a clean `main` branch. Installed apps then ask their users to update. Keep an offline copy
+of `~/.gitprotector-release/signing-key.json`: without it, installed apps can never be updated again.
 
 ## Code signing policy
 See [CODE_SIGNING.md](CODE_SIGNING.md) for signing, team roles and privacy.

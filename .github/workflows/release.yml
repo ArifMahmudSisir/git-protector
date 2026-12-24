@@ -147,5 +147,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd files
+          # Made by packaging/release.py (signed updates): that release is complete, leave it alone.
+          if gh release view --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" >/dev/null 2>&1; then exit 0; fi
           sha256sum -- * > SHA256SUMS.txt
           gh release create --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes --title "Git Protector $GITHUB_REF_NAME" -- "$GITHUB_REF_NAME" *

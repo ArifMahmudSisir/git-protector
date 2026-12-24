@@ -5,7 +5,7 @@
 set -e
 cd "$(dirname "$0")/.."
 mkdir -p dist
-MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd):/src" python:3.12-bullseye bash -euc '
+MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/src" python:3.12-bullseye bash -euc '
   mkdir /work && cd /src && tar --exclude=./.venv --exclude=./dist --exclude=./build --exclude=./.git -cf - . | tar -xf - -C /work
   cd /work
   pip install -q -r packaging/requirements.txt

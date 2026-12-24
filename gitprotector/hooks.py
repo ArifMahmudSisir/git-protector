@@ -22,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import __version__, config, gitutil
+from . import __version__, config, gitutil, trust
 from .rules import plain, plain_line
 from .scanner import ScanReport, scan_new, scan_tree
 
@@ -269,6 +269,17 @@ def _print_findings(findings, limit=15) -> None:
         _err(f"  ... and {len(findings) - limit} more (see Activity in Git Protector)")
 
 
+def _warn_trusted(findings) -> None:
+    """Files marked as false alarms do not block, but are named every time."""
+    trusted = [f for f in findings if f.trusted]
+    if trusted:
+        files = len({f.path for f in trusted})
+        _err(f"git-protector: WARNING, {files} file(s) you marked as a false alarm are in this update. "
+             "Please check them again:")
+        _print_findings(trusted, limit=50)
+        _err("  To stop trusting one: gitprotector trust list, then gitprotector trust remove ID")
+
+
 def _repo_root() -> str:
     top = gitutil.run(["rev-parse", "--show-toplevel"], check=False).stdout.strip()
     if top:
@@ -318,7 +329,7 @@ def _passed(repo, updates, cfg, remember=False) -> bool:
     """Git can announce the same update twice in a row (once more for its packed list of refs). True if exactly this
     one, under the same settings, passed in the last minutes. Ids stand for content, so nothing can have changed."""
     key = hashlib.sha256(json.dumps([__version__, repo, sorted(updates), cfg["block_severity"], cfg["extra_iocs"],
-                                     cfg["block_forced_updates"]]).encode()).hexdigest()
+                                     cfg["block_forced_updates"], trust.digest()]).encode()).hexdigest()
     path = config.data_dir() / "last-passed"
     try:
         if remember:
@@ -364,7 +375,8 @@ def handle_pre_push(args, stdin_text: str) -> int:
         report.merge(_scan_objects(repo, [local_sha], exclude, cfg["extra_iocs"]))
     if not pushed:
         return 0
-    blocking = report.at_least(cfg["block_severity"])
+    blocking = [f for f in report.at_least(cfg["block_severity"]) if not f.trusted]
+    _warn_trusted(report.findings)
     event = {"repo": repo, "remote": url, "refs": [r for r, _ in pushed],
              "sha": pushed[0][1][:12], "findings": [f.to_dict() for f in report.findings[:50]],
              "forced": forced}
@@ -379,13 +391,17 @@ def handle_pre_push(args, stdin_text: str) -> int:
         _print_findings(blocking)
         _err("")
         _err("  Nothing was sent. Remove these files from your commits, then push again.")
-        _err("  If you are sure they are safe: set GITPROTECTOR_ALLOW=1 for that one push.")
+        _err("  Checked a file by hand and it is a false alarm? Mark it in the app, or: gitprotector trust add FILE")
+        _err("  (it then only gives a warning, until the file changes).")
+        _err("  To allow just this one push: set GITPROTECTOR_ALLOW=1.")
         _err("")
         config.append_event({"type": "push_blocked", "message": f"Blocked push to {url}", **event})
         return 1
     if report.findings:
-        _err(f"git-protector: pushing with {len(report.findings)} lower-severity warning(s):")
-        _print_findings(report.findings, limit=5)
+        others = [f for f in report.findings if not f.trusted]
+        if others:
+            _err(f"git-protector: pushing with {len(others)} lower-severity warning(s):")
+            _print_findings(others, limit=5)
         config.append_event({"type": "push_warning", "message": f"Push to {url} had warnings", **event})
     return 0
 
@@ -421,7 +437,8 @@ def handle_reference_transaction(args, stdin_text: str) -> int:
               if ref.startswith("refs/remotes/") and not gitutil.is_zero(old)
               and gitutil.has_commit(old) and not gitutil.is_ancestor(old, new)]
     from .rules import WARN_ONLY_RULES
-    blocking = [f for f in report.at_least(cfg["block_severity"]) if f.rule not in WARN_ONLY_RULES]
+    blocking = [f for f in report.at_least(cfg["block_severity"]) if f.rule not in WARN_ONLY_RULES and not f.trusted]
+    _warn_trusted(report.findings)
     block = bool(blocking) or (bool(forced) and cfg["block_forced_updates"])
     event = {"repo": repo, "refs": [u[2] for u in updates], "sha": news[0][:12],
              "findings": [f.to_dict() for f in report.findings[:50]], "forced": forced}
@@ -447,8 +464,10 @@ def handle_reference_transaction(args, stdin_text: str) -> int:
         _err(f"git-protector: WARNING, remote history was rewritten (force-push): {', '.join(forced)}")
         config.append_event({"type": "forced_update", "message": "Remote history was rewritten", **event})
     if report.findings:
-        _err(f"git-protector: incoming commits have {len(report.findings)} lower-severity warning(s):")
-        _print_findings(report.findings, limit=5)
+        others = [f for f in report.findings if not f.trusted]
+        if others:
+            _err(f"git-protector: incoming commits have {len(others)} lower-severity warning(s):")
+            _print_findings(others, limit=5)
         config.append_event({"type": "fetch_warning", "message": "Incoming update had warnings", **event})
     _passed(repo, updates, cfg, remember=True)
     return 0

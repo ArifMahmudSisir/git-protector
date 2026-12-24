@@ -5,6 +5,9 @@ Rules of the game:
 * Config files that run things by themselves (.vscode/tasks.json, settings.json,
   package.json, devcontainer.json) are *neutralized*: only the dangerous entries are
   removed, so the rest of the project's settings keep working.
+* Build configs (tailwind.config.js, vite.config.ts, ...) often get malware added to a good file.
+  If it can be told apart for certain, only the added code is cut out, whatever the action
+  (also "delete"); otherwise the whole file is handled as before.
 * After a code file is removed, every Python line that imports it is replaced by a no-op
   (``pass  # [Git Protector] ...``, which is valid in any block), and each edited file is
   compiled. If it no longer compiles, that edit is undone and reported, so removing malware
@@ -27,7 +30,7 @@ from pathlib import Path
 
 from . import config
 from .progress import QUIET
-from .rules import NODE_ODD_FILE, NPM_LIFECYCLE, RISKY_CMD, load_jsonc, norm_path
+from .rules import BUILD_CONFIG, NODE_ODD_FILE, NPM_LIFECYCLE, RISKY_CMD, load_jsonc, norm_path, offscreen
 
 TAG = "[Git Protector]"
 SUFFIX = ".quarantined"  # stored copies get this so they can't be run or imported
@@ -249,6 +252,118 @@ NEUTRALIZABLE = re.compile(r"(^|/)\.vscode/(tasks|settings)\.json$|\.code-worksp
                            r"|(^|/)\.devcontainer(/[^/]+)?/devcontainer\.json$|(^|/)\.devcontainer\.json$", re.I)
 
 
+# ---------------------------------------------------------------- build configs with malware added to them
+
+EXPORT = re.compile(r"^(?:export\s+default\b|module\.exports\s*=(?!=))", re.M)
+ANY_EXPORT = re.compile(r"\bmodule\.exports\b|\bexports\.|^\s*export\b", re.M)
+DECLARED = re.compile(r"\b(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)")
+
+
+def _js_depths(text: str):
+    """[(position, character, bracket depth after it)] of the code outside strings, comments and regular
+    expressions; None if brackets or strings do not match up."""
+    out, stack, i, n, last = [], [], 0, len(text), ""
+    pairs = {")": "(", "]": "[", "}": "{"}
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            i = text.find("\n", i)
+            if i < 0:
+                break
+            continue
+        if text.startswith("/*", i):
+            i = text.find("*/", i + 2) + 2
+            if i < 2:
+                return None
+            continue
+        if c in "'\"`" or (c == "/" and (not last or last in "(,=:[!&|?{};>")):
+            in_set, i = False, i + 1
+            while i < n and (text[i] != c or in_set):
+                if text[i] == "\\":
+                    i += 1
+                elif text[i] == "\n" and c != "`":
+                    return None
+                elif c == "/" and text[i] in "[]":
+                    in_set = text[i] == "["
+                i += 1
+            if i >= n:
+                return None
+            last = '"'
+            out.append((i, '"', len(stack)))
+        else:
+            if c in "([{":
+                stack.append(c)
+            elif c in pairs and (not stack or stack.pop() != pairs[c]):
+                return None
+            out.append((i, c, len(stack)))
+            if not c.isspace():
+                last = c
+        i += 1
+    return None if stack else out
+
+
+def _export_end(text: str) -> int:
+    """Where the config's export statement ends, or -1."""
+    m, code = EXPORT.search(text), _js_depths(text)
+    if not m or code is None:
+        return -1
+    begun = False
+    for i, c, depth in code:
+        if i < m.end():
+            continue
+        if depth == 0 and c == ";":
+            return i + 1
+        if depth == 0 and c == "\n" and begun and text[i:].lstrip()[:1] not in (".", ",", "?", ":", "&", "|", "+"):
+            return i
+        begun = begun or not c.isspace()
+    return len(text)
+
+
+def _top_names(code: str) -> set:
+    """Names that other code in the file could use: declared outside every block."""
+    outside = {i for i, _c, depth in _js_depths(code) or () if depth == 0}
+    return {m.group(1) for m in DECLARED.finditer(code) if m.start() in outside}
+
+
+def strip_injected(rel: str, text: str, extra_iocs=()):
+    """Cut malware out of a build config. Returns (new text, description), or (None, reason) when unsure."""
+    from .scanner import scan_content
+    if not BUILD_CONFIG.search(rel):
+        return None, "not a build config"
+    new, last = [], 0
+    for start, end in offscreen(text):  # hidden far to the right of a normal line
+        if _js_depths(text[start:end].rstrip("\r")) is None:
+            return None, "the hidden code goes on in other lines"
+        new.append(text[last:start])
+        last = end - 1 if text[end - 1:end] == "\r" else end
+    new = "".join([*new, text[last:]])
+    if scan_content(rel, new.encode("utf-8"), extra_iocs):  # added below the config
+        end = _export_end(new)
+        if end < 0:
+            return None, "unusual structure"
+        head, tail = new[:end], new[end:]
+        if ANY_EXPORT.search(tail) or not scan_content(rel, tail.encode("utf-8"), extra_iocs) or any(
+                re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", head) for name in _top_names(tail)):
+            return None, "the added code cannot be told apart from the config"
+        new = head.rstrip() + ("\r\n" if "\r\n" in text else "\n")
+    if new == text or not EXPORT.search(new) or _js_depths(new) is None or scan_content(
+            rel, new.encode("utf-8"), extra_iocs):
+        return None, "the added code cannot be told apart from the config"
+    return new, f"cut out the added malware ({len(text) - len(new):,} characters) and kept your config"
+
+
+def _strip_file(target: Path, rel: str):
+    """strip_injected for a file on disk, as bytes: line ends stay as they are."""
+    if not BUILD_CONFIG.search(rel):
+        return None, ""
+    try:
+        text = target.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "not text"
+    new, how = strip_injected(rel, text)
+    return (None if new is None else new.encode("utf-8")), how
+
+
 # ---------------------------------------------------------------- references (keep the project starting)
 
 def _py_modules(rel: str) -> list[str]:
@@ -464,12 +579,14 @@ STEPS = [("clean", "Clean files", 3), ("imports", "Fix imports", 1)]
 
 
 def act(root, paths, action: str, reason: str = "", progress=QUIET) -> ActionResult:
-    """action: "auto" (neutralize config, quarantine the rest), "quarantine" or "delete"."""
+    """action: "auto" (neutralize config, quarantine the rest), "quarantine" or "delete".
+
+    With each of them, a build config keeps its own code if the malware in it can be cut out."""
     root = Path(root)
     res = ActionResult()
     paths = list(dict.fromkeys(norm_path(p) for p in paths))
     vault = Vault(root, reason or action) if action != "delete" else None
-    removed = []
+    removed, changed_configs = [], []
     for i, rel in enumerate(paths):
         progress.step("clean", i, len(paths), rel)
         why = third_party_reason(os.path.join(str(root), rel))
@@ -491,10 +608,23 @@ def act(root, paths, action: str, reason: str = "", progress=QUIET) -> ActionRes
         except OSError as exc:
             res.errors.append(f"{rel}: {exc}")
             continue
-        if data is not None and not scan_content(rel, data):
+        found = scan_content(rel, data)
+        if data is not None and not found:
             res.skipped.append(rel)
             continue
+        if found and all(f.trusted for f in found):
+            res.warnings.append(f"{rel}: not changed: you marked this file as a false alarm.")
+            continue
         try:
+            new, how = _strip_file(target, rel)
+            if new is not None:
+                if vault:
+                    vault.store(root, rel, "neutralized-original", move=False)
+                os.chmod(target, target.stat().st_mode | 0o200)
+                target.write_bytes(new)
+                res.done.append(f"{rel}: {how}" + (" (original kept in quarantine)" if vault else ""))
+                changed_configs.append(rel)
+                continue
             if action == "auto" and NEUTRALIZABLE.search(rel):
                 text = target.read_text(encoding="utf-8", errors="replace")
                 new, how = neutralize_text(rel, text)
@@ -532,7 +662,7 @@ def act(root, paths, action: str, reason: str = "", progress=QUIET) -> ActionRes
             "remove. The remote branch itself has to be restored to a clean commit; see the finding window."]
     config.append_event({"type": "remediated", "repo": str(root), "message": f"{action}: {len(res.done)} change(s)",
                          "actions": res.done, "warnings": res.warnings})
-    if removed and (root / ".git").exists():
+    if (removed or changed_configs) and (root / ".git").exists():
         res.warnings.append("These changes are only in your working folder. Commit them (git add -A && git commit) "
                             "so the malware is also removed from the repository.")
     return res

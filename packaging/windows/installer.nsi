@@ -3,6 +3,7 @@
 
 Unicode true
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 
 !ifndef VERSION
   !define VERSION "1.2.0"
@@ -45,10 +46,18 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 Arif Mahmud Sisir"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+; "/S /UPDATE": started by the app itself. Keeps the user's choices and opens the app again.
+Var Updating
+
 Section "${APP} (required)" SecMain
   SectionIn RO
   ; Close a running copy so its files can be replaced.
   nsExec::Exec 'taskkill /F /IM GitProtector.exe'
+  Pop $0
+  ; A scan that is running now ends, and git then stops that push or fetch (to be safe).
+  nsExec::Exec 'taskkill /F /IM gitprotector-cli.exe'
+  Pop $0
+  Sleep 1000
   SetOutPath "$INSTDIR"
   File "${SRC}/GitProtector.exe"
   File "${SRC}/README.md"
@@ -88,6 +97,24 @@ SectionEnd
 Section "Start when I log in" SecAutostart
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "GitProtector" '"$INSTDIR\GitProtector.exe" --background'
 SectionEnd
+
+Function .onInit
+  StrCpy $Updating "0"
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  IfErrors done
+    StrCpy $Updating "1"
+    !insertmacro UnselectSection ${SecProtect}
+    !insertmacro UnselectSection ${SecDesktop}
+    !insertmacro UnselectSection ${SecAutostart}
+  done:
+FunctionEnd
+
+Function .onInstSuccess
+  StrCmp $Updating "1" 0 +2
+    Exec '"$INSTDIR\GitProtector.exe" --background'
+FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "The app and the scanner used by git."

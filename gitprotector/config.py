@@ -19,6 +19,8 @@ DEFAULTS = {
     "autostart_offered": False,  # start-at-login is turned on once, on the first run
     # The global core.hooksPath that was set before we installed, so we can chain to and restore it.
     "prev_hooks_path": None,
+    "update_check": True,  # look for a new version and ask
+    "update_later": 0,  # "Later" was chosen: do not ask again before this time
     # True between "turn on" and "turn off": lets us notice when something else turned it off.
     "protection_on": False,
     # Extra strings (addresses, domains, file names) that always count as critical.

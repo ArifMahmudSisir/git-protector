@@ -29,7 +29,7 @@ GREEN = "#0f6f50"
 GREEN_DARK = "#0b5840"
 RED = "#b92d27"
 AMBER = "#96530a"
-SEV_COLORS = {"critical": RED, "high": "#b8460f", "medium": AMBER}
+SEV_COLORS = {"critical": RED, "high": "#b8460f", "medium": AMBER, "info": MUTED}
 STATE_COLORS = {"done": GREEN, "running": GREEN, "error": RED, "stopped": AMBER, "waiting": "#a9bab0"}
 
 _scale = 1.0

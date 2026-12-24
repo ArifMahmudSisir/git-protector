@@ -6,7 +6,7 @@ import os
 import re
 from dataclasses import dataclass, field
 
-from . import gitutil
+from . import gitutil, trust
 from .progress import QUIET
 from .rules import CODE_EXT, RANK, Finding, content_rules, git_path_rules, is_vendor, norm_path, path_rules
 
@@ -31,11 +31,14 @@ class ScanReport:
     truncated: bool = False
 
     def add(self, findings) -> None:
-        seen = {(f.rule, f.path, f.location) for f in self.findings}
+        seen = {(f.rule, f.path, f.location): i for i, f in enumerate(self.findings)}
         for f in findings:
-            if (f.rule, f.path, f.location) not in seen:
-                seen.add((f.rule, f.path, f.location))
+            key = (f.rule, f.path, f.location)
+            if key not in seen:
+                seen[key] = len(self.findings)
                 self.findings.append(f)
+            elif self.findings[seen[key]].trusted and not f.trusted:
+                self.findings[seen[key]] = f  # another version of a file marked as a false alarm: never hide it
         self.findings.sort(key=lambda f: (-RANK.get(f.severity, 0), f.path))
 
     def merge(self, other: "ScanReport") -> None:
@@ -86,7 +89,12 @@ OBFUSCATION_RULES = {"obfuscated-js", "very-long-line", "invisible-unicode"}
 
 
 def scan_content(path: str, data, extra_iocs=(), in_git=False, known_only=False) -> list:
+    """Findings in one file. Those the user marked as false alarms have ``trusted`` set and severity "info"."""
     path = norm_path(path)
+    return trust.apply(path, data, _scan_content(path, data, extra_iocs, in_git, known_only))
+
+
+def _scan_content(path: str, data, extra_iocs, in_git, known_only) -> list:
     found = path_rules(path) + (git_path_rules(path) if in_git else [])
     if data is None:
         if path.lower().endswith(CODE_EXT) and not known_only and not is_vendor(path):

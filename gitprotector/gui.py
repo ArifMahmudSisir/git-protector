@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from tkinter import filedialog, messagebox, ttk
 
-from . import (APP_NAME, AUTHOR, __version__, autostart, config, fullscan, github, hooks, progress, remediate, scanner,
-               selfcheck, tray, ui, watcher)
+from . import (APP_NAME, AUTHOR, __version__, autostart, config, fullscan, github, gitutil, hooks, progress, remediate,
+               rules, scanner, selfcheck, tray, trust, ui, update, watcher)
 from .rules import HIGH_CONFIDENCE_RULES, Finding
 from .ui import AMBER, BG, GREEN, MUTED, RED, SEV_COLORS, TEXT
 
@@ -26,9 +28,64 @@ EVENT_LABELS = {
     "protection_off": "Protection off", "error": "Error", "scan": "Scan",
     "local_malware": "Malware in your project files", "self_tampered": "Git Protector was tampered with",
     "remote_malware": "Malware on the remote (GitHub) only", "remediated": "Cleaned", "restored": "Restored from quarantine",
+    "marked_safe": "Marked as false alarm", "unmarked_safe": "False alarm mark removed",
 }
 SEVERITY_CHOICES = [("critical", "Critical only"), ("high", "High and critical (recommended)"),
                     ("medium", "Medium and above (strict)")]
+
+
+def flagged_content(finding: Finding, root: str = "") -> bytes:
+    """The very version of the file that was flagged: from git if the finding names a commit, else from disk.
+    Raises ValueError with a reason for the user."""
+    path = finding.path
+    if finding.location == "startup":
+        raise ValueError("This is a startup setting, not a file, so it cannot be marked.")
+    if root and not os.path.isdir(root):
+        raise ValueError("The folder this finding belongs to is not available.")
+    if finding.commit:
+        if not root or not re.fullmatch(r"[0-9a-fA-F]{7,64}", finding.commit):
+            raise ValueError("The commit of this finding is not known.")
+        name = f"{finding.commit}:{path}"
+        try:
+            size = int(gitutil.out(["cat-file", "-s", name], cwd=root))
+            # "cat-file blob", not "show": exactly the stored bytes, and never a program set as a text converter.
+            data = gitutil.run(["cat-file", "blob", name], cwd=root, binary=True).stdout if (
+                size <= scanner.size_limit(path)) else None
+        except (gitutil.GitError, OSError, ValueError):
+            raise ValueError("Git does not have this version of the file here (any more), so it cannot be read.") from None
+    else:
+        full = os.path.join(root, path)
+        if not os.path.isabs(full):
+            raise ValueError("The folder of this file is not known.")
+        try:
+            if os.path.islink(full):
+                raise ValueError("This is a link. Check where it leads; it cannot be marked.")
+            data = scanner.read_file(full)
+        except OSError as exc:
+            raise ValueError(f"The file could not be read: {exc.strerror or exc}") from None
+    if data is None:
+        raise ValueError("The file is too large to be checked, so it cannot be marked.")
+    return data
+
+
+def recheck(findings, root: str = "", extra_iocs=()) -> tuple:
+    """(content, what the rules say about it now) for findings in one version of one file. ValueError if it
+    cannot be read or no longer gives one of these findings."""
+    first = findings[0]
+    data = flagged_content(first, root)
+    now = scanner.scan_content(first.path, data, extra_iocs, in_git=bool(first.commit))
+    if {f.rule for f in findings} - {f.rule for f in now}:
+        raise ValueError("The file has changed: this version no longer gives this finding. Scan again.")
+    return data, now
+
+
+def _untrusted(findings) -> list:
+    return [f for f in findings if not f.trusted]
+
+
+def _marked_note(findings) -> str:
+    n = len(findings) - len(_untrusted(findings))
+    return f" {n:,} marked as false alarm: please check again." if n else ""
 
 
 def _find_repos(root: str, job=progress.QUIET, max_depth=5) -> list[str]:
@@ -63,6 +120,7 @@ class App:
         self.last_watch = "never"
         self.last_result = ("", MUTED)
         self.alerted: set = set()
+        self.updating = False
 
         root.title(f"{APP_NAME}")
         self.font = ui.setup(root)
@@ -83,8 +141,11 @@ class App:
             root.createcommand("tk::mac::Quit", self.quit_app)
         self.refresh_status()
         self.refresh_repos()
+        if self.protected and getattr(sys, "frozen", False):  # after an update the hook scripts may need to change too
+            hooks.write_scripts()
 
         threading.Thread(target=self._watch_loop, daemon=True).start()
+        threading.Thread(target=self._update_loop, daemon=True).start()
         root.after(100, self._pump)
         root.after(2000, self._poll_events)
         # Closing the window keeps protection running in the background (watcher + alerts).
@@ -135,9 +196,13 @@ class App:
         self._tab_fullscan(nb)
         self._tab_github(nb)
         self._tab_quarantine(nb)
+        self._tab_false_alarms(nb)
         self._tab_activity(nb)
         self.pill = tk.Label(nb.foot, font=(self.font[0], self.font[1], "bold"), fg="white", pady=ui.px(6))
         self.pill.pack(fill="x", pady=(0, ui.px(8)))
+        self.update_btn = ttk.Button(nb.foot, text="Check for updates", style="Nav.TButton",
+                                     command=lambda: self.check_update(asked=True))
+        self.update_btn.pack(fill="x")
         ttk.Button(nb.foot, text="Quit Git Protector", style="Nav.TButton", command=self.quit_app).pack(fill="x")
         tk.Label(nb.foot, text=f"Version {__version__}\nby {AUTHOR}", bg=ui.SIDE, fg="#8fa99b", justify="left",
                  font=(self.font[0], self.font[1] - 1)).pack(anchor="w", padx=ui.px(14), pady=(ui.px(8), 0))
@@ -189,6 +254,9 @@ class App:
         self.autostart_var = tk.BooleanVar(value=autostart.is_enabled())
         ttk.Checkbutton(st, text="Start when the computer turns on (in the tray, no window)",
                         variable=self.autostart_var, command=self.toggle_autostart).pack(anchor="w")
+        self.update_var = tk.BooleanVar(value=self.cfg["update_check"])
+        ttk.Checkbutton(st, text="Tell me when a new version is available",
+                        variable=self.update_var, command=self.save_settings).pack(anchor="w")
         iv = ttk.Frame(st, style="Inner.TFrame")
         iv.pack(anchor="w", pady=(px(8), 0))
         ttk.Label(iv, text="Check watched repositories every", style="Card.TLabel").pack(side="left")
@@ -270,12 +338,8 @@ class App:
                                        state="disabled")
         self.fs_repos_btn.pack(side="left")
         self._action_buttons(abar, self.fullscan_act)
-        note = ttk.Frame(tab)
-        note.pack(side="bottom", fill="x", pady=(ui.px(8), 0))
-        self.fs_tv = self._findings_tree(tab, self.fs_panel)
-        self.fs_tv.all_button(note).pack(side="left")
-        ttk.Label(note, text="With nothing selected, Clean and Quarantine act on known malware only.",
-                  style="Page.TLabel").pack(side="left", padx=ui.px(10))
+        self.fs_tv = self._findings_tree(tab, self.fs_panel, root=lambda: "",
+                                         hint="With nothing selected, Clean and Quarantine act on known malware only.")
         self.fs_cancel = threading.Event()
         self.fs_repos = []
 
@@ -309,6 +373,7 @@ class App:
                 self.fs_panel.finish(
                     job, f"{'Stopped early. ' if res.cancelled else ''}{ui.count(res.files, 'file')} read. "
                          f"{ui.count(len(bad), 'high or critical finding')}."
+                         + _marked_note(res.findings)
                          + (f" {res.errors:,} files or folders are locked by the system." if res.errors else "")
                          + (f" {res.cloud:,} online-only files were not downloaded." if res.cloud else ""),
                     RED if bad else AMBER if res.cancelled else GREEN, "stopped" if res.cancelled else "done")
@@ -333,7 +398,7 @@ class App:
                 messagebox.showinfo(APP_NAME, "Select the rows to delete first, or click 'Select all'.")
                 return
             # One click acts only on findings that match known malware; heuristics need a human look.
-            chosen = [f for f in tv._gp.values() if f.rule in HIGH_CONFIDENCE_RULES]
+            chosen = [f for f in _untrusted(tv._gp.values()) if f.rule in HIGH_CONFIDENCE_RULES]
         files = [f for f in chosen if not f.location and not remediate.third_party_reason(f.path)]
         if len(files) < len([f for f in chosen if not f.location]):
             messagebox.showinfo(APP_NAME, "Files inside installed packages (node_modules, .venv, site-packages) "
@@ -465,7 +530,7 @@ class App:
             def done():
                 hits = kept + res.hits
                 self._gh_show(hits)
-                known = len({(h.repo, h.finding.path) for h in hits if h.known})
+                known = len({(h.repo, h.finding.path) for h in hits if h.known and not h.finding.trusted})
                 self.gh_panel.finish(
                     job, f"{'Stopped early. ' if res.cancelled else ''}"
                          f"{ui.count(res.repos, 'repository', 'repositories')} scanned. {ui.count(len(hits), 'finding')}; "
@@ -596,20 +661,28 @@ class App:
         n = sum(ev.get("type") in ("push_blocked", "fetch_blocked") for ev in self.event_data.values())
         self.tiles["blocked"].configure(text=n, foreground=RED if n else TEXT)
 
-    def _findings_tree(self, parent, panel, actions=None, after=None):
+    def _findings_tree(self, parent, panel, actions=None, after=None, root=None, hint=""):
         """Findings table. ``actions``: callable returning the folder the paths are relative to
-        (enables the Clean / Quarantine / Delete buttons); ``after`` runs when an action finished."""
+        (enables the Clean / Quarantine / Delete buttons); ``after`` runs when an action finished.
+        ``root``: the same folder for a table without those buttons (only "Mark as false alarm")."""
         if actions:
             bar = ttk.Frame(parent)
             bar.pack(side="bottom", fill="x", pady=(ui.px(10), 0))
             self._action_buttons(bar, lambda action: self._act(tv, panel, actions(), action, after))
+        root = actions or root
+        if root:
+            note = ttk.Frame(parent)
+            note.pack(side="bottom", fill="x", pady=(ui.px(8), 0))
+            ttk.Button(note, text="Mark as false alarm...", command=lambda: self.mark_false_alarm(tv, root())
+                       ).pack(side="right")
         tv = ui.Table(parent, (("sev", 80, "Severity"), ("file", 310, "File"), ("what", 330, "What"),
                                ("snippet", 180, "Code")), "No findings to show.")
         tv._gp = {}
         if actions:
-            tv.all_button(bar).pack(side="left")
-            ttk.Label(bar, text="Nothing selected = all high and critical.", style="Page.TLabel"
-                      ).pack(side="left", padx=ui.px(10))
+            hint = "Nothing selected = all high and critical."
+        if root and hint:
+            tv.all_button(note).pack(side="left")
+            ttk.Label(note, text=hint, style="Page.TLabel").pack(side="left", padx=ui.px(10))
         tv.column("sev", stretch=False)
         for sev, color in SEV_COLORS.items():
             tv.tag_configure(sev, foreground=color)
@@ -639,6 +712,88 @@ class App:
             if hasattr(tv, "_gp"):
                 tv._gp[iid] = f
 
+    # ------------------------------------------------------------ false alarms
+
+    def mark_false_alarm(self, tv, root):
+        def say(text):
+            ui.dialog(tv, APP_NAME, "Not marked", text)
+        chosen = {i: tv._gp[i] for i in tv.selection() if i in tv._gp}
+        chosen = {i: f for i, f in chosen.items() if not f.trusted}
+        if not chosen:
+            return say("Select the finding you checked first. Findings that are marked already are listed as INFO.")
+        if len({(f.path, f.commit) for f in chosen.values()}) > 1:
+            return say("Mark one file at a time: each one has to be read by you first.")
+        found = list(chosen.values())
+        never = [f for f in found if not trust.can_mark(f.rule)]
+        if never:
+            return say(f"\"{never[0].title}\" can never be marked as a false alarm: "
+                       + ("this file contains known malware. Clean or quarantine it instead."
+                          if never[0].rule == "known-malware" else "the file could not be checked properly."))
+        iocs = config.load()["extra_iocs"]
+        try:
+            data, _ = recheck(found, root, iocs)
+        except ValueError as exc:
+            return say(str(exc))
+        first = found[0]
+        details = f"File: {first.path}" + (f"\nCommit: {first.commit}" if first.commit else "")
+        for f in found:
+            details += (f"\n\n{f.severity.upper()}: {f.title}\nRule: {f.rule}" + (f", line {f.line}" if f.line else "")
+                        + (f"\nCode: {f.snippet}" if f.snippet else ""))
+        if not ui.dialog(
+                tv, APP_NAME, "Mark as false alarm?",
+                "Only do this if you opened the file and read the code yourself, to the far right end of every line. "
+                "Malware is often hidden behind a long run of spaces in tailwind, postcss, vite and eslint config files.\n\n"
+                "This version of the file will no longer be blocked. You still get a warning to check it again, and if "
+                "the file changes in any way it is flagged in full again.",
+                details, ok="I read it: mark as false alarm", cancel="Cancel", danger=True):
+            return
+        try:
+            # Exactly the content that was checked above, even if the file changed while the question was open.
+            if not trust.mark(first.path, data, sorted({f.rule for f in found})):
+                return say("This file is not text or could not be read completely, so it cannot be marked.")
+            now = {f.rule: f for f in scanner.scan_content(first.path, data, iocs, in_git=bool(first.commit))}
+        except (OSError, ValueError) as exc:
+            return say(f"The mark could not be saved: {exc}")
+        for iid, old in chosen.items():
+            new = now.get(old.rule)
+            if new and new.trusted and tv.exists(iid):
+                new.commit, new.location = old.commit, old.location
+                tv._gp[iid] = new
+                tv.item(iid, values=(new.severity.upper(), tv.item(iid, "values")[1], new.title, new.snippet[:200]),
+                        tags=(new.severity,))
+        tv.selection_set(())
+        self.refresh_false_alarms()
+
+    def _tab_false_alarms(self, nb):
+        tab = nb.add("False alarms", "Findings you marked as false alarms. They no longer block, but you still get a warning. "
+                                     "If the file changes, it is flagged in full again.")
+        bar = ttk.Frame(tab)
+        bar.pack(side="bottom", fill="x", pady=(ui.px(10), 0))
+        ttk.Button(bar, text="Remove mark", command=self.unmark_selected).pack(side="right")
+        tv = ui.Table(tab, (("time", 140, "Time"), ("file", 420, "File"), ("rule", 180, "Rule"),
+                            ("sha", 140, "Content (SHA-256)")), "Nothing is marked as a false alarm.")
+        tv.box.pack(fill="both", expand=True)
+        tv.all_button(bar).pack(side="left")
+        self.trust_tv = tv
+        self.refresh_false_alarms()
+
+    def refresh_false_alarms(self):
+        tv = self.trust_tv
+        tv.delete(*tv.get_children())
+        for e in trust.entries():
+            tv.insert("", "end", iid=str(e["id"]), values=(e.get("time", ""), ui.tail(e.get("path", ""), 60), e.get("rule", ""),
+                                                           e.get("sha256", "")[:16]))
+
+    def unmark_selected(self):
+        sel = self.trust_tv.selection()
+        if not sel:
+            return
+        if not messagebox.askyesno(APP_NAME, f"Remove {ui.count(len(sel), 'mark')}? These findings block again from now on."):
+            return
+        for i in sel:
+            trust.unmark(i)
+        self.refresh_false_alarms()
+
     # ------------------------------------------------------------ clean / quarantine / delete
 
     ACTION_TEXT = {
@@ -659,6 +814,11 @@ class App:
     @staticmethod
     def _doubt(findings) -> str:
         """Warn when the choice includes files that only look suspicious."""
+        marked = {f.path for f in findings if f.trusted}
+        if marked:
+            findings = _untrusted(findings)
+            return (f"\n\n{ui.count(len(marked), 'file here has', 'files here have')} a finding you marked as a false "
+                    "alarm." + App._doubt(findings))
         known = {f.path for f in findings if f.rule in HIGH_CONFIDENCE_RULES}
         n = len({f.path for f in findings} - known)
         return (f"\n\nBe careful: {ui.count(n, 'file')} here only LOOKS suspicious and may be a false alarm."
@@ -797,6 +957,7 @@ class App:
         self.cfg = config.load()
         self.cfg["block_severity"] = self.sev_var.get()
         self.cfg["block_forced_updates"] = bool(self.forced_var.get())
+        self.cfg["update_check"] = bool(self.update_var.get())
         try:
             self.cfg["watch_interval_min"] = max(1, min(1440, int(self.interval_var.get())))
         except ValueError:
@@ -811,6 +972,95 @@ class App:
             messagebox.showerror(APP_NAME, f"Could not change startup setting:\n{exc}")
             self.autostart_var.set(autostart.is_enabled())
         self.refresh_status()
+
+    # ------------------------------------------------------------ updates
+
+    def _update_loop(self):
+        time.sleep(30)  # let the computer finish starting
+        while True:
+            cfg = config.load()
+            if cfg["update_check"] and update.PUBLIC_KEY and time.time() >= cfg["update_later"]:
+                self.q.put(("call", self.check_update))
+            time.sleep(6 * 3600)
+
+    def check_update(self, asked=False):
+        """``asked``: the user pressed the button, so say it also when there is nothing new."""
+        if self.updating:
+            return
+        self.updating = True
+        self.update_btn.configure(state="disabled", text="Checking...")
+
+        def work():
+            try:
+                found, error = update.check(), ""
+            except Exception as exc:
+                found, error = None, str(exc)
+            # "after": a question may stay open for hours, and must not hold up the queue meanwhile
+            self.q.put(("call", lambda: self.root.after(0, self._update_answer, found, error, asked)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_idle(self):
+        self.updating = False
+        self.update_btn.configure(state="normal", text="Check for updates")
+
+    def _update_answer(self, found, error, asked):
+        if not found:
+            self._update_idle()
+            if "NOT signed" in error:  # somebody may be tampering with the releases: always say so
+                messagebox.showwarning(APP_NAME, f"Do not download Git Protector now: {error}.")
+            elif asked and error:
+                messagebox.showerror(APP_NAME, f"Could not check for updates: {error}.")
+            elif asked:
+                messagebox.showinfo(APP_NAME, f"You have the newest version ({__version__}).")
+            return
+        self.update_btn.configure(text=f"Version {found.version} is available")
+        self._notify(f"{APP_NAME} {found.version} is available", "Open Git Protector to update.")
+        name = update.kind()
+        how = ("Git Protector closes for a moment and opens again by itself. Your settings are kept. A scan that is "
+               "running stops." if name == update.WINDOWS else
+               "The file is downloaded and checked. You then get the command that installs it." if name else
+               "This copy cannot update itself. The download page will open.")
+        if not ui.dialog(self.root, f"{APP_NAME} update", f"Version {found.version} is available. Update now?",
+                         f"You have version {__version__}. {how}", rules.plain(found.notes),
+                         ok="Update now" if name else "Open page", cancel="Later"):
+            cfg = config.load()
+            cfg["update_later"] = int(time.time()) + 24 * 3600
+            config.save(cfg)
+            self._update_idle()
+            return
+        if not name:
+            webbrowser.open(update.RELEASES)
+            self._update_idle()
+            return
+        self.update_btn.configure(text="Downloading...")
+        shown = [-1]
+
+        def report(share):
+            percent = int(share * 100)
+            if percent != shown[0]:
+                shown[0] = percent
+                self.q.put(("call", lambda: self.update_btn.configure(text=f"Downloading {percent}%")))
+
+        def work():
+            try:
+                path = update.download(found, name, report)
+                if name == update.WINDOWS:
+                    update.install(path)
+                self.q.put(("call", lambda: self.root.after(0, self._update_downloaded, path, name)))
+            except Exception as exc:
+                error = str(exc)
+                self.q.put(("call", lambda: (self._update_idle(), messagebox.showerror(
+                    APP_NAME, f"Could not update: {error}.\n\nNothing was changed."))))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_downloaded(self, path, name):
+        if name == update.WINDOWS:
+            self.update_btn.configure(text="Installing...")
+            self.root.after(120_000, self._update_idle)  # still here: the installer did not start
+            return
+        self._update_idle()
+        ui.dialog(self.root, f"{APP_NAME} update", "Downloaded and checked",
+                  "Quit Git Protector, run this command in a terminal, then open it again:", update.by_hand(path))
 
     # ------------------------------------------------------------ repositories
 
@@ -927,8 +1177,9 @@ class App:
             report = scanner.scan_repo(path, config.load()["extra_iocs"], job)
 
             def done():
-                self.last_result = (f"Deep scan of {os.path.basename(path)}: {ui.count(len(report.findings), 'finding')} in "
-                                    f"{ui.count(report.scanned, 'file')}.", RED if report.at_least("high") else
+                real = _untrusted(report.findings)
+                self.last_result = (f"Deep scan of {os.path.basename(path)}: {ui.count(len(real), 'finding')} in "
+                                    f"{ui.count(report.scanned, 'file')}.{_marked_note(report.findings)}", RED if report.at_least("high") else
                                     AMBER if report.findings else GREEN)
                 self.repo_panel.finish(job, *self.last_result)
                 self._repo_line()
@@ -986,18 +1237,21 @@ class App:
             def done():
                 self._fill_findings(self.scan_tv, report.findings)
                 note = " It stopped at the file limit." if report.truncated else ""
-                worst = f" The worst is {report.worst}." if report.findings else ""
+                real = _untrusted(report.findings)
+                worst = f" The worst is {report.worst}." if real else ""
                 self.scan_panel.finish(job, f"{ui.count(report.scanned, 'file')} scanned. "
-                                            f"{ui.count(len(report.findings), 'finding')}."
-                                            f"{worst}{note}",
-                                       SEV_COLORS.get(report.worst, AMBER if report.truncated else GREEN))
+                                            f"{ui.count(len(real), 'finding')}."
+                                            f"{worst}{_marked_note(report.findings)}{note}",
+                                       SEV_COLORS[report.worst] if real else
+                                       AMBER if report.truncated or report.findings else GREEN)
             return done
         self._run(self.scan_panel, f"Scanning {path}", scanner.FOLDER_STEPS, work,
                   always=lambda: self.scan_btn.configure(state="normal"))
 
     def _live_result(self, win, tv, panel, job, repo, rep):
         """Show what a repository contains now, in the window of an older event."""
-        _, remote = scanner.split_by_location(rep)
+        real = scanner.ScanReport(_untrusted(rep.findings))
+        _, remote = scanner.split_by_location(real)
         bad_local = [f for f in rep.findings if not f.location and f.severity in ("high", "critical")]
         stamp = time.strftime("%H:%M:%S")
         if bad_local:
@@ -1005,11 +1259,12 @@ class App:
         elif remote:
             text, status = (f"Now ({stamp}): your files are clean. Still infected: {', '.join(remote)} (remote branch, "
                             "fix on GitHub)."), "warning"
-        elif any(f.location.startswith("commit:") for f in rep.findings):
+        elif any(f.location.startswith("commit:") for f in real.findings):
             text, status = (f"Now ({stamp}): your files are clean. The removed files are still in your last commit: "
                             "commit the change (git add -A, git commit) to finish."), "warning"
         else:
-            text, status = f"Now ({stamp}): nothing found. All clean.", "ok"
+            text, status = (f"Now ({stamp}): nothing" + (" else" if len(real.findings) < len(rep.findings) else "")
+                            + f" found.{_marked_note(rep.findings) or ' All clean.'}"), "ok"
         message = {"blocked": "Malware in your files", "ok": "Clean",
                    "warning": (f"Your files clean; {', '.join(remote)} infected" if remote
                                else "Files cleaned; commit the change")}[status]
@@ -1096,7 +1351,8 @@ class App:
             again = ttk.Button(foot, text="Scan again now", command=lambda: rescan())
             again.pack(side="left")
         tv = self._findings_tree(frame, live, actions=(lambda: ev["repo"]) if live else None,
-                                 after=lambda: rescan() if live else win.destroy())
+                                 after=lambda: rescan() if live else win.destroy(),
+                                 root=(lambda: ev["repo"]) if ev.get("findings") and ev.get("repo") else None)
 
         def rescan():
             if not win.winfo_exists():

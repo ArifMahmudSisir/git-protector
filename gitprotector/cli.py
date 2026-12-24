@@ -7,7 +7,7 @@ import builtins
 import json
 import sys
 
-from . import APP_NAME, __version__, config, hooks, progress, remediate, rules, scanner, watcher
+from . import APP_NAME, __version__, config, hooks, progress, remediate, rules, scanner, trust, watcher
 
 
 def print(*args, **kw):  # noqa: A001 - names and code from repositories must not control the terminal
@@ -96,6 +96,85 @@ def _github(args) -> int:
     return 1 if failed else 0
 
 
+def _trust(args, error) -> int:
+    import os
+    if args.op == "list":
+        for e in trust.entries():
+            print(f"{e['id']}  {e['time']}  {e['rule']:22} {rules.plain_line(e['path'])}")
+        if not trust.entries():
+            print("No files are marked as false alarms.")
+        return 0
+    if not args.target:
+        error("give the file to mark" if args.op == "add" else "give the id (see: gitprotector trust list)")
+    if args.op == "remove":
+        if not trust.unmark(args.target):
+            print("No such id (see: gitprotector trust list)", file=sys.stderr)
+            return 1
+        print("Removed. The file is reported in full again.")
+        return 0
+    path = os.path.abspath(args.target)
+    root = os.path.dirname(path)
+    while not os.path.exists(os.path.join(root, ".git")) and os.path.dirname(root) != root:
+        root = os.path.dirname(root)
+    # The name inside the repository, as the hooks see it.
+    name = os.path.relpath(path, root) if os.path.exists(os.path.join(root, ".git")) else path
+    try:
+        data = scanner.read_file(path)
+    except OSError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    found = [f for f in scanner.scan_content(name, data, config.load()["extra_iocs"], in_git=True) if not f.trusted]
+    if args.rule:
+        found = [f for f in found if f.rule in args.rule]
+    if not found:
+        print("Nothing to mark: no such finding in this file.")
+        return 1
+    for f in found:
+        no = "" if trust.can_mark(f.rule) else "  (cannot be marked)"
+        print(f"[{f.severity.upper():8}] {rules.plain_line(f.path)}{':' + str(f.line) if f.line else ''}  {f.title}"
+              f"  [{f.rule}]{no}")
+        if f.snippet:
+            print(f"           > {rules.plain_line(f.snippet[:140])}")
+    wanted = [f.rule for f in found if trust.can_mark(f.rule)]
+    if not wanted:
+        print("This cannot be marked as a false alarm.", file=sys.stderr)
+        return 1
+    print("\nMark this only if you read the whole file, also far to the right of long lines. It will no longer be "
+          "blocked,\nonly shown as a warning, until the file changes.")
+    if not args.yes and input("Mark as a false alarm? [y/N] ").strip().lower() != "y":
+        return 1
+    done = trust.mark(path, data, wanted)
+    if not done:
+        print("This file cannot be marked: it could not be read completely.", file=sys.stderr)
+        return 1
+    print(f"Marked as a false alarm: {', '.join(done)}")
+    return 0
+
+
+def _update(install: bool) -> int:
+    from . import update
+    try:
+        found = update.check()
+        if not found:
+            print(f"You have the newest version ({__version__}).")
+            return 0
+        print(f"Version {found.version} is available (you have {__version__}).\n\n{found.notes}\n")
+        name = update.kind()
+        if not install or not name:
+            print("Install it with: gitprotector update --install" if name else f"Get it from {update.RELEASES}")
+            return 0
+        path = update.download(found, name)
+    except update.UpdateError as exc:
+        print(f"Update: {exc}.", file=sys.stderr)
+        return 1
+    if name == update.WINDOWS:
+        update.install(path)
+        print("Installing. Git Protector opens again when it is done.")
+    else:
+        print(f"Downloaded and checked. Install it with:\n  {update.by_hand(path)}")
+    return 0
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("gui", "--minimized", "--background"):
@@ -136,6 +215,13 @@ def main(argv=None) -> int:
     qa = sub.add_parser("quarantine", help="list, restore or permanently delete quarantined files")
     qa.add_argument("op", choices=["list", "restore", "purge"])
     qa.add_argument("id", nargs="?")
+    tr = sub.add_parser("trust", help="mark a file you checked by hand as a false alarm (it then only gives a warning)")
+    tr.add_argument("op", choices=["add", "list", "remove"])
+    tr.add_argument("target", nargs="?", metavar="FILE or ID")
+    tr.add_argument("--rule", action="append", help="add: mark only this rule (repeatable)")
+    tr.add_argument("--yes", action="store_true", help="add: do not ask for confirmation")
+    up = sub.add_parser("update", help="look for a new version")
+    up.add_argument("--install", action="store_true", help="download, check and install it")
     sub.add_parser("selfcheck", help="check that nothing has tampered with Git Protector itself")
     gh = sub.add_parser("github", help="scan or clean every GitHub repository of your account",
                         description="Uses git's saved GitHub login, or the token in GITPROTECTOR_GITHUB_TOKEN.")
@@ -225,6 +311,10 @@ def main(argv=None) -> int:
         problems = selfcheck.check()
         print("\n".join(problems) or "Nothing has tampered with Git Protector.")
         return 2 if problems else 0
+    elif args.cmd == "update":
+        return _update(args.install)
+    elif args.cmd == "trust":
+        return _trust(args, p.error)
     elif args.cmd == "github":
         return _github(args)
     elif args.cmd == "add":

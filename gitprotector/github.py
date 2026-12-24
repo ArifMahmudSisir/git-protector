@@ -365,7 +365,7 @@ class RepoClone:
         """Paths in one commit to clean: the chosen ones, or everything that matches known malware."""
         out = set()
         for path, (_mode, blob) in files.items():
-            found = self.cache.get((path, blob))
+            found = [f for f in self.cache.get((path, blob)) or () if not f.trusted]  # not the user's false alarms
             if not found or _in_package(path):
                 continue
             if paths is not None:
@@ -392,7 +392,8 @@ class RepoClone:
         for cmd in scripts.values():
             m = NODE_ODD_FILE.search(cmd) if isinstance(cmd, str) else None
             side = "/".join(x for x in (folder, m.group(1)) if x) if m else ""
-            if side in files and any(RANK[f.severity] >= RANK["high"] for f in self.cache.get((side, files[side][1]), [])):
+            if side in files and any(
+                    RANK[f.severity] >= RANK["high"] and not f.trusted for f in self.cache.get((side, files[side][1]), [])):
                 out.add(side)
         return out
 
@@ -412,6 +413,11 @@ class RepoClone:
             new, how = None, ""
             if remediate.NEUTRALIZABLE.search(path) and mode != "120000":
                 new, how = remediate.neutralize_text(path, self.blob(blob).decode("utf-8", "replace"))
+            elif mode != "120000":
+                try:
+                    new, how = remediate.strip_injected(path, self.blob(blob).decode("utf-8"), self.iocs)
+                except UnicodeDecodeError:
+                    pass
             is_package = path.lower().rsplit("/", 1)[-1] == "package.json"
             still = new is not None and any(f.rule in HIGH_CONFIDENCE_RULES
                                             for f in scan_content(path, new.encode("utf-8"), self.iocs))
@@ -481,7 +487,7 @@ class RepoClone:
         """Rebuild every commit that contains the malware, and the commits after it."""
         pairs = self.history(tip)
         self.judge([(p, b) for p, b, _ in pairs], check)
-        suspect = {(p, b) for p, b, _ in pairs if self.cache.get((p, b))}
+        suspect = {(p, b) for p, b, _ in pairs if any(not f.trusted for f in self.cache.get((p, b)) or ())}
         if not suspect:
             return tip
         # Commits before the first suspicious one stay exactly as they are.
@@ -669,7 +675,8 @@ def plan(hits, chosen=None, history=False) -> dict:
     """{(repo, branch): (sha, paths or None)}. ``chosen`` = hits the user picked; None = all known malware."""
     jobs: dict = {}
     for h in hits if chosen is None else chosen:
-        if (h.in_history and not history) or (chosen is None and not h.known) or _in_package(h.finding.path):
+        if (h.in_history and not history) or (chosen is None and not h.known) or h.finding.trusted or (
+                _in_package(h.finding.path)):
             continue
         sha, paths = jobs.setdefault((h.repo, h.branch), (h.sha, None if chosen is None else set()))
         if paths is not None:
