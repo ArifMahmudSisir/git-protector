@@ -28,7 +28,7 @@
       <a class="button" id="main-download" href="#download">Download</a>
       <a class="plain" href="#use">See how to use it</a>
     </p>
-    <p class="small">Version <span data-version>1.4.3</span>. Needs git 2.28 or newer.</p>
+    <p class="small">Version <span data-version>1.5.1</span>. Needs git 2.28 or newer.</p>
   </div>
   <figure class="terminal">
     <figcaption>What you see when a pull is blocked</figcaption>
@@ -70,27 +70,26 @@ The remote contains possible malware:
       <h3>Linux</h3>
       <p>Ubuntu 20.04+, Debian 11+ and similar, 64-bit Intel/AMD</p>
       <a class="button" href="downloads/gitprotector_amd64.deb" download>Download .deb</a>
-      <p class="small"><span data-size="gitprotector_amd64.deb">45 MB</span></p>
+      <p class="small"><span data-size="gitprotector_amd64.deb">46 MB</span></p>
       <p>Other distributions: <a href="downloads/GitProtector-linux-x86_64.tar.gz" download>download .tar.gz</a> <span class="small" data-size="GitProtector-linux-x86_64.tar.gz">54 MB</span></p>
     </li>
     <li data-os="mac">
       <h3>macOS <span class="tag">Preview</span></h3>
       <p>You build the app on your Mac with one command. It has not been tested on a Mac yet.</p>
       <a class="button" href="downloads/GitProtector-source.zip" download>Download source</a>
-      <p class="small"><span data-size="GitProtector-source.zip">181 KB</span></p>
+      <p class="small"><span data-size="GitProtector-source.zip">344 KB</span></p>
     </li>
   </ul>
   <p class="small">To check a download, compare it with <a href="downloads/SHA256SUMS.txt">SHA256SUMS.txt</a>. Read the <a href="#signing">code signing policy</a>.</p>
 </section>
 
 <section class="wrap" id="new">
-  <h2>New in version 1.4.3</h2>
+  <h2>New in version 1.5.1</h2>
   <ul class="news">
-    <li>Closes several ways malware could get past the scan. Update if you have an older version.</li>
-    <li>If a push, pull or clone can't be checked, it is now stopped instead of let through.</li>
-    <li>Quarantine, delete and the GitHub clean-up remove an infected <code>.vscode</code> folder completely.</li>
-    <li>GitHub scans try again when a download is interrupted.</li>
-    <li>Confirmation windows fit on the screen, however many files you select.</li>
+    <li>Finds backdoors in build files such as <code>vite.config.ts</code> that download code and run it, and code hidden far to the right of the visible text.</li>
+    <li>Removes code that was injected into a config file and keeps the rest of the file.</li>
+    <li>Mark a finding as a false alarm after you checked it, also on the GitHub tab, where the app shows you the file first. It stays in the list and no longer blocks.</li>
+    <li>A marked file is reported in full again as soon as it changes. Known malware can never be marked.</li>
   </ul>
 </section>
 
@@ -177,8 +176,9 @@ cd GitProtector &amp;&amp; ./install.sh</pre></li>
   <h2>Code signing policy</h2>
   <p>Windows releases are not signed yet. We are preparing an application to SignPath Foundation. Once it is accepted: free code signing provided by <a href="https://about.signpath.io">SignPath.io</a>, certificate by <a href="https://signpath.org">SignPath Foundation</a>.</p>
   <p>Author, reviewer and approver: <a href="https://github.com/ArifMahmudSisir">Arif Mahmud Sisir</a>. Every release is built from the public source code and approved by hand.</p>
-  <h3>Privacy</h3>
+  <h3 id="privacy">Privacy</h3>
   <p>Git Protector has no telemetry and sends nothing to its author. It connects to the git servers of repositories you choose to watch, and to GitHub when you use the GitHub tab.</p>
+  <p>This website asks for your name, email and profession before a download, to know who uses Git Protector. We save them with the date and the file you chose, on our own server, and do not share them. Your browser remembers only that you filled in the form.</p>
 </section>
 </main>
 
@@ -189,9 +189,30 @@ cd GitProtector &amp;&amp; ./install.sh</pre></li>
       <p>Arif designed and built Git Protector to keep malware out of the code developers share.</p>
       <p><a href="https://github.com/ArifMahmudSisir">github.com/ArifMahmudSisir</a> · <a href="https://github.com/ArifMahmudSisir/git-protector">Source code</a></p>
     </div>
-    <p class="small">Git Protector <span data-version>1.4.3</span><br>© 2026 Arif Mahmud Sisir. Open source, MIT license.</p>
+    <p class="small">Git Protector <span data-version>1.5.1</span><br>© 2026 Arif Mahmud Sisir. Open source, MIT license.</p>
   </div>
 </footer>
+
+<dialog id="register" aria-labelledby="register-title">
+  <form novalidate>
+    <h2 id="register-title">Before you download</h2>
+    <p class="small">Tell us who uses Git Protector. You are asked only once in this browser.</p>
+    <label for="reg-name">Name</label>
+    <input id="reg-name" name="name" autocomplete="name" maxlength="100" required aria-describedby="reg-name-error">
+    <p class="error" id="reg-name-error"></p>
+    <label for="reg-email">Email</label>
+    <input id="reg-email" name="email" type="email" autocomplete="email" maxlength="254" required aria-describedby="reg-email-error">
+    <p class="error" id="reg-email-error"></p>
+    <label for="reg-profession">Profession</label>
+    <input id="reg-profession" name="profession" list="professions" autocomplete="organization-title" maxlength="100" required aria-describedby="reg-profession-error">
+    <datalist id="professions"><option>Software developer</option><option>Student</option><option>DevOps engineer</option><option>Security engineer</option><option>Team lead</option><option>Teacher</option><option>Designer</option></datalist>
+    <p class="error" id="reg-profession-error"></p>
+    <div class="trap" aria-hidden="true"><label>Website <input name="website" tabindex="-1" autocomplete="off"></label></div>
+    <p class="small">Saved on our own server and not shared. <a href="#privacy">Privacy</a></p>
+    <p class="form-actions"><button class="button" type="submit">Download</button><button class="quiet" type="button">Cancel</button></p>
+    <p class="status" role="status"></p>
+  </form>
+</dialog>
 <script src="script.js"></script>
 </body>
 </html>
