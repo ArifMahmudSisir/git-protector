@@ -145,7 +145,8 @@ Git 2.28 or newer is required (for the `reference-transaction` hook).
 
 ## False alarms
 
-If you checked a flagged file by hand and it is safe, mark it as a false alarm: in the app, or with
+If you checked a flagged file by hand and it is safe, mark it as a false alarm: in the app (also on the **GitHub** tab,
+where it shows you the whole file first and the clean-up then leaves it alone), or with
 
 ```
 gitprotector trust add FILE      (shows what was found and asks; --rule R marks only that rule)

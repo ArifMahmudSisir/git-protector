@@ -88,6 +88,14 @@ class FlaggedContent(unittest.TestCase):
             self.assertTrue(trust.unmark(entry["id"]))
         self.assertFalse(gui.recheck([found], str(self.repo))[1][0].trusted)
 
+    def test_code_to_read_shows_what_an_editor_hides(self):
+        shown = gui.readable(b"export default {}" + b" " * 3000 + b"run()\r\n" + "a\u200bb".encode())
+        self.assertIn("export default {}", shown)
+        self.assertIn("3,000 spaces", shown)
+        self.assertIn("run()", shown)
+        self.assertIn("a\\x200bb", shown)
+        self.assertIn("NOT SHOWN", gui.readable(b"x" * (gui.MAX_SHOWN + 5)))
+
 
 if __name__ == "__main__":
     unittest.main()

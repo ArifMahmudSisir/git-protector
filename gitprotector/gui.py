@@ -79,6 +79,19 @@ def recheck(findings, root: str = "", extra_iocs=()) -> tuple:
     return data, now
 
 
+MAX_SHOWN = 60_000  # characters of a file shown in a question
+
+
+def readable(data: bytes) -> str:
+    """A file's text to read before marking it, with what an editor hides made visible."""
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n")
+    text = rules.plain(re.sub(r"[ \t]{100,}", lambda m: f"\n[!!! {len(m.group()):,} spaces, then:]\n", text))
+    if len(text) > MAX_SHOWN:
+        text = (f"{text[:MAX_SHOWN]}\n\n[!!! NOT SHOWN: {len(text) - MAX_SHOWN:,} more characters. "
+                "Read the rest on GitHub before you mark this file.]")
+    return text
+
+
 def _untrusted(findings) -> list:
     return [f for f in findings if not f.trusted]
 
@@ -475,6 +488,11 @@ class App:
         tv.box.pack(fill="both", expand=True)
         tv.all_button(low).pack(side="left")
         ttk.Label(low, text="Nothing selected = all known malware.", style="Page.TLabel").pack(side="left", padx=px(10))
+        note = ttk.Frame(tab)
+        note.pack(side="bottom", fill="x", pady=(px(8), 0), before=tv.box)
+        self.gh_mark_btn = ttk.Button(note, text="Mark as false alarm...", command=self.gh_mark, state="disabled")
+        self.gh_mark_btn.pack(side="right")
+        tv.bind("<Double-1>", self._gh_detail)
         self.gh_tv = tv
 
     def _gh_run(self, title, steps, work, unit=""):
@@ -489,6 +507,7 @@ class App:
             b.configure(state=state(True))
         self.gh_scan_btn.configure(state=state(self.gh_client))
         self.gh_clean_btn.configure(state=state(self.gh_hits))
+        self.gh_mark_btn.configure(state=state(self.gh_hits))
         self.gh_stop_btn.configure(state="normal" if busy else "disabled")
 
     def gh_connect(self, token):
@@ -534,7 +553,7 @@ class App:
                 self.gh_panel.finish(
                     job, f"{'Stopped early. ' if res.cancelled else ''}"
                          f"{ui.count(res.repos, 'repository', 'repositories')} scanned. {ui.count(len(hits), 'finding')}; "
-                         f"{ui.count(known, 'file')} with known malware."
+                         f"{ui.count(known, 'file')} with known malware." + _marked_note([h.finding for h in hits])
                          + (f" {len(res.errors)} could not be scanned." if res.errors else ""),
                     RED if known else AMBER if hits or res.errors or res.cancelled else GREEN,
                     "stopped" if res.cancelled else "done")
@@ -542,6 +561,47 @@ class App:
                     ui.dialog(self.root, APP_NAME, "Not fully scanned", details="\n".join(res.errors + res.notes))
             return done
         self._gh_run("Scanning GitHub", github.SCAN_STEPS, work, "repositories")
+
+    def _gh_detail(self, _=None):
+        hit = self.gh_hits.get(next(iter(self.gh_tv.selection()), ""))
+        if hit:
+            f = hit.finding
+            ui.dialog(self.root, APP_NAME, f"{f.severity.upper()}: {f.title}",
+                      f"{hit.repo} ({hit.branch}, commit {f.commit})\n{f.path}" + (f", line {f.line}" if f.line else ""),
+                      rules.plain(f.snippet))
+
+    def gh_mark(self):
+        """Mark the selected file version as a false alarm. It stays in the list, but is never removed."""
+        def say(text):
+            ui.dialog(self.root, APP_NAME, "Not marked", text)
+        chosen = [self.gh_hits[i] for i in self.gh_tv.selection() if i in self.gh_hits]
+        chosen = [h for h in chosen if not h.finding.trusted]
+        why = self._cannot_mark([h.finding for h in chosen], {(h.blob, h.finding.path) for h in chosen})
+        if why:
+            return say(why)
+        client, first, iocs = self.gh_client, chosen[0], config.load()["extra_iocs"]
+
+        def work(job):
+            job.step("file")
+            data = github.flagged_file(client, chosen, iocs)
+
+            def done():
+                self.gh_panel.finish(job, "Read the code before you mark it.", AMBER)
+                found = list({h.finding.rule: h.finding for h in chosen}.values())
+                where = f"Repository: {first.repo} ({first.branch})\n"
+                if not self._confirm_mark(self.root, found, where, "\n\nThe whole file:\n\n" + readable(data)):
+                    return self.gh_panel.finish(job, "Nothing was marked.", AMBER)
+                try:
+                    if not trust.mark(first.finding.path, data, sorted(f.rule for f in found)):
+                        return say("This file is not text or could not be read completely, so it cannot be marked.")
+                except (OSError, ValueError) as exc:
+                    return say(f"The mark could not be saved: {exc}")
+                self._gh_show(github.apply_marks(self.gh_hits.values(), first, data))
+                self.refresh_false_alarms()
+                self.gh_panel.finish(job, "Marked as a false alarm. It stays in the list as INFO and will not be removed. "
+                                          "Scan again to see if old commits have other versions of this file.", GREEN)
+            return done
+        self._gh_run("Getting the file from GitHub", [("file", "Download the file", 1)], work)
 
     def gh_clean(self):
         history = bool(self.gh_history.get())
@@ -714,38 +774,51 @@ class App:
 
     # ------------------------------------------------------------ false alarms
 
+    @staticmethod
+    def _cannot_mark(found, files) -> str:
+        """Why these selected findings cannot be marked, or "". ``files``: the different file versions among them."""
+        if not found:
+            return "Select the finding you checked first. Findings that are marked already are listed as INFO."
+        if len(files) > 1:
+            return "Mark one file at a time: each one has to be read by you first."
+        never = next((f for f in found if not trust.can_mark(f.rule)), None)
+        if never:
+            return (f"\"{never.title}\" can never be marked as a false alarm: "
+                    + ("this file contains known malware. Clean or quarantine it instead."
+                       if never.rule == "known-malware" else "the file could not be checked properly."))
+        return ""
+
+    @staticmethod
+    def _confirm_mark(parent, found, where="", code="") -> bool:
+        first = found[0]
+        details = f"{where}File: {first.path}" + (f"\nCommit: {first.commit}" if first.commit else "")
+        for f in found:
+            details += (f"\n\n{f.severity.upper()}: {f.title}\nRule: {f.rule}" + (f", line {f.line}" if f.line else "")
+                        + (f"\nCode: {f.snippet}" if f.snippet else ""))
+        return ui.dialog(
+            parent, APP_NAME, "Mark as false alarm?",
+            "Only do this if you read the code yourself, to the far right end of every line. "
+            "Malware is often hidden behind a long run of spaces in tailwind, postcss, vite and eslint config files.\n\n"
+            "This version of the file will no longer be blocked. You still get a warning to check it again, and if "
+            "the file changes in any way it is flagged in full again.",
+            details + code, ok="I read it: mark as false alarm", cancel="Cancel", danger=True)
+
     def mark_false_alarm(self, tv, root):
         def say(text):
             ui.dialog(tv, APP_NAME, "Not marked", text)
         chosen = {i: tv._gp[i] for i in tv.selection() if i in tv._gp}
         chosen = {i: f for i, f in chosen.items() if not f.trusted}
-        if not chosen:
-            return say("Select the finding you checked first. Findings that are marked already are listed as INFO.")
-        if len({(f.path, f.commit) for f in chosen.values()}) > 1:
-            return say("Mark one file at a time: each one has to be read by you first.")
         found = list(chosen.values())
-        never = [f for f in found if not trust.can_mark(f.rule)]
-        if never:
-            return say(f"\"{never[0].title}\" can never be marked as a false alarm: "
-                       + ("this file contains known malware. Clean or quarantine it instead."
-                          if never[0].rule == "known-malware" else "the file could not be checked properly."))
+        why = self._cannot_mark(found, {(f.path, f.commit) for f in found})
+        if why:
+            return say(why)
         iocs = config.load()["extra_iocs"]
         try:
             data, _ = recheck(found, root, iocs)
         except ValueError as exc:
             return say(str(exc))
         first = found[0]
-        details = f"File: {first.path}" + (f"\nCommit: {first.commit}" if first.commit else "")
-        for f in found:
-            details += (f"\n\n{f.severity.upper()}: {f.title}\nRule: {f.rule}" + (f", line {f.line}" if f.line else "")
-                        + (f"\nCode: {f.snippet}" if f.snippet else ""))
-        if not ui.dialog(
-                tv, APP_NAME, "Mark as false alarm?",
-                "Only do this if you opened the file and read the code yourself, to the far right end of every line. "
-                "Malware is often hidden behind a long run of spaces in tailwind, postcss, vite and eslint config files.\n\n"
-                "This version of the file will no longer be blocked. You still get a warning to check it again, and if "
-                "the file changes in any way it is flagged in full again.",
-                details, ok="I read it: mark as false alarm", cancel="Cancel", danger=True):
+        if not self._confirm_mark(tv, found):
             return
         try:
             # Exactly the content that was checked above, even if the file changed while the question was open.

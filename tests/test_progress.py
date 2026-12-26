@@ -1,3 +1,4 @@
+import gc
 import os
 import shutil
 import tempfile
@@ -144,11 +145,16 @@ class PanelTest(unittest.TestCase):
             self.root = tk.Tk()
         except tk.TclError as exc:
             self.skipTest(f"no display: {exc}")
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(self._free)
         from gitprotector import ui
         self.ui = ui
         ui.setup(self.root)
         self.root.geometry("900x400")
+
+    def _free(self):
+        self.root.destroy()
+        self.root = None
+        gc.collect()  # here: Tk aborts the program if a thread of a later test does it
 
     def test_newest_unfinished_job_is_shown_and_result_stays(self):
         badges = []

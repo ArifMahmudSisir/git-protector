@@ -13,6 +13,8 @@ How it stays safe:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -26,10 +28,10 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import __version__, config, gitutil, remediate, workers
+from . import __version__, config, gitutil, remediate, trust, workers
 from .progress import QUIET
 from .remediate import ActionResult
 from .rules import HIGH_CONFIDENCE_RULES, NODE_ODD_FILE, RANK, Finding
@@ -140,6 +142,7 @@ class Hit:
     sha: str
     finding: Finding
     in_history: bool = False
+    blob: str = ""  # git's id of the exact file content
 
     @property
     def known(self) -> bool:
@@ -216,6 +219,35 @@ def check_files(items, extra_iocs=()) -> list:
             found = [f for f in found if f.rule in HIGH_CONFIDENCE_RULES]
         out.append(found)
     return out
+
+
+def flagged_file(client: Client, hits: list, extra_iocs=()) -> bytes:
+    """The exact content that gave these findings (all of one file version), downloaded again from GitHub."""
+    hit = hits[0]
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", hit.blob):
+        raise GitHubError("This version of the file is not known. Scan again.")
+    answer = client.get(f"/repos/{hit.repo}/git/blobs/{hit.blob}")
+    try:
+        if answer["encoding"] != "base64":
+            raise ValueError
+        data = base64.b64decode(answer["content"])
+    except (KeyError, TypeError, ValueError):
+        raise GitHubError("GitHub did not send this file.") from None
+    kind = hashlib.sha1 if len(hit.blob) == 40 else hashlib.sha256
+    if kind(b"blob %d\0" % len(data) + data).hexdigest() != hit.blob:
+        raise GitHubError("GitHub sent another content than the one that was scanned. Scan again.")
+    if len(data) > size_limit(hit.finding.path):
+        raise GitHubError("The file is too large to be checked, so it cannot be marked.")
+    now, = check_files([(hit.finding.path, data)], extra_iocs)
+    if {h.finding.rule for h in hits} - {f.rule for f in now}:
+        raise GitHubError("This file no longer gives this finding. Scan again.")
+    return data
+
+
+def apply_marks(hits, marked: Hit, data: bytes) -> list:
+    """The same hits after a file was marked as a false alarm: also its copies on other branches and repositories."""
+    return [replace(h, finding=trust.apply(h.finding.path, data, [h.finding])[0]) if h.blob == marked.blob else h
+            for h in hits]
 
 
 class RepoClone:
@@ -600,8 +632,9 @@ def scan_repo(client: Client, repo: dict, extra_iocs=(), cancel=None, progress=Q
             seen = seen_on[branch] = set()
             for pair in now:
                 for f in clone.cache[pair]:
-                    seen.add((f.rule, f.path))
-                    hits.append(Hit(clone.name, branch, sha, Finding(**{**f.to_dict(), "commit": sha[:12]})))
+                    seen.add((f.rule, f.path, f.trusted))
+                    hits.append(Hit(clone.name, branch, sha, Finding(**{**f.to_dict(), "commit": sha[:12]}),
+                                    blob=pair[1]))
         progress.step("newest", len(branches), len(branches))
         for i, (branch, sha) in enumerate(branches.items()):
             check()
@@ -610,11 +643,12 @@ def scan_repo(client: Client, repo: dict, extra_iocs=(), cancel=None, progress=Q
             clone.judge([(p, b) for p, b, _ in past], check, report)
             for path, blob, commit in past:
                 for f in clone.cache[(path, blob)]:
-                    # Old heuristic findings are noise; old copies of known malware still matter.
-                    if f.rule in HIGH_CONFIDENCE_RULES and (f.rule, f.path) not in seen:
-                        seen.add((f.rule, f.path))
+                    # Old heuristic findings are noise; old copies of known malware still matter. A version
+                    # marked as a false alarm must not hide another one that is not.
+                    if f.rule in HIGH_CONFIDENCE_RULES and (f.rule, f.path, f.trusted) not in seen:
+                        seen.add((f.rule, f.path, f.trusted))
                         hits.append(Hit(clone.name, branch, sha,
-                                        Finding(**{**f.to_dict(), "commit": commit[:12]}), in_history=True))
+                                        Finding(**{**f.to_dict(), "commit": commit[:12]}), in_history=True, blob=blob))
             if int(clone.git("rev-list", "--count", sha).stdout) > HISTORY_LIMIT:
                 notes.append(f"{clone.name} ({branch}): only the newest {HISTORY_LIMIT} commits were checked")
     hits.sort(key=lambda h: (h.branch, h.in_history, -RANK.get(h.finding.severity, 0), h.finding.path))
